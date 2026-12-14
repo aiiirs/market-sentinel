@@ -19,7 +19,7 @@ MarketSentinel 用于在 A 股交易时段监控指定场内 ETF 的 IOPV 溢价
 6. 按单独设置的时间间隔发送分组溢价汇总。
 7. 记录重试与失败；行情源连续失败达到设定次数后，尝试发送健康告警。
 
-非 A 股交易时段，程序会保持运行，但不会请求行情或发送提醒。
+非 A 股交易时段，程序会保持运行，但不会请求行情或发送溢价提醒，仍可能发送日历健康提示。
 
 ## 消息类型
 
@@ -122,7 +122,7 @@ group = "日本 ETF"
 | `summary_interval_seconds` | `1800` | 定时汇总的发送间隔（秒）；设为 `0` 可关闭汇总。 |
 | `summary_groups` | `[...]` | 汇总卡片中展示的分组名称及顺序。其他分组仍可触发告警，但不会显示在定时汇总中。 |
 | `health_cooldown_seconds` | `3600` | 同类健康告警的最短发送间隔（秒）。 |
-| `failure_alert_after_rounds` | `3` | 全量行情连续失败达到该次数后，尝试发送健康告警。 |
+| `failure_alert_after_rounds` | `3` | 行情请求失败或数据不全连续达到该次数后，尝试发送健康告警。 |
 | `random_delay_min_seconds` | `1` | 行情请求前随机等待的最小秒数。 |
 | `random_delay_max_seconds` | `5` | 行情请求前随机等待的最大秒数。 |
 | `max_retries` | `3` | 行情请求或 Webhook 请求失败时的最大尝试次数。 |
@@ -154,6 +154,13 @@ group = "日本 ETF"
 | `threshold` | 百分比阈值。只有 `溢价率 <= threshold` 才会提醒。 |
 | `group` | 逻辑分组名称。加入 `summary_groups` 后才会出现在定时汇总中。 |
 
+## 行情保护与可选跨组提醒
+
+- 沪市日历到期前 30 天内每日预警，超出覆盖范围时暂停轮询，需更新日历；不按工作日猜测交易日。
+- 超过 10 分钟、超前超过 60 秒或跨交易时段的行情不参与计算。成交量为零且无开盘价时简写为“停牌中”，不代表交易所已确认停牌。其余缺失显示未知，分组范围只计算有效报价。
+- `[monitor].direct_quotes = true` 默认让东方财富行情直连，AKShare 回退仍依赖同一上游。可选环境变量 `MARKET_IOPV_SNAPSHOT=data/independent.json` 指定可信独立源提供的本地 JSON，以六位代码为键，每行同时包含数值型 `timestamp`（Unix 秒）、`price`、`iopv`、`open`、`volume`。只补缺，不用昨净值代替实时 IOPV。
+- 同时配置 `纳斯达克` 和 `美国50` 两个组后，可设置 `[spread_alerts].enabled = true`。纳指最高减美国50最低 ≥ `to_us50_threshold`（默认 10 个百分点）或纳指最低减美国50最高 ≤ `to_nasdaq_threshold`（默认 5 个百分点）时提醒。两向同时触发均不发；当天同向重复提醒须比上次进一步移动 `repeat_gap`（默认 2 个百分点）且经过 `cooldown_seconds`（默认 1800 秒）。不假设持仓，不执行交易。
+
 ## 美股温度日报
 
 独立脚本 us_market_temperature.py 将纳斯达克100、标普500、VIX、VXN 和尽力获取的 CNN Fear & Greed 指数整理为一张飞书 Markdown 卡片。它与 ETF 溢价监控相互独立，拥有独立配置和跨重启去重状态。
@@ -162,7 +169,7 @@ group = "日本 ETF"
 
     US_MARKET_TEMPERATURE_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/替换为你的地址
 
-默认在新加坡时间每天 09:00 后检查。只有出现新的美股收盘日才会发送，重启后也不会重复发送同一个收盘日。可先预览、不发送，再启动常驻任务：
+示例默认关闭推送。正式启用时在 `temperature.toml` 设置 `[schedule].send_enabled = true`。新加坡时间 09:00 检查四组行情最近两个收盘日是否一致。整日休市表覆盖 2026–2028 年，到期前需更新。首次失败后第 5、15、30、60 分钟重试，飞书业务码成功才在 `data/us_market_temperature_state.json` 记录收盘日。预览不发送、不改状态。可分别设置 `YAHOO_DIRECT=1`、`CNN_DIRECT=1` 直连。
 
     ./run_us_market_temperature.sh --preview
     ./run_us_market_temperature.sh

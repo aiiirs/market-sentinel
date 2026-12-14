@@ -1,6 +1,7 @@
 # Copy this file to config.toml. Keep real Webhook URLs only in .env.
 
 [monitor]
+direct_quotes = true
 poll_seconds = 300
 cooldown_seconds = 1800
 summary_interval_seconds = 1800
@@ -17,6 +18,14 @@ log_file = "logs/market_sentinel.log"
 
 [calendar]
 exchange = "XSHG"
+
+# Optional: requires ETFs in both groups named 纳斯达克 and 美国50.
+[spread_alerts]
+enabled = false
+to_us50_threshold = 10.0
+to_nasdaq_threshold = 5.0
+cooldown_seconds = 1800
+repeat_gap = 2.0
 
 [feishu]
 webhook_env = "MARKET_SENTINEL_FEISHU_WEBHOOK"

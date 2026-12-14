@@ -19,7 +19,7 @@ For every polling round, MarketSentinel:
 6. Sends a compact group summary at a separate configured interval.
 7. Records retries and failures; after repeated source failures it sends a health alert if a health Webhook is configured.
 
-Outside A-share trading sessions, the monitor stays alive but does not fetch quotes or send notifications.
+Outside A-share trading sessions, the monitor stays alive but does not fetch quotes or send premium alerts. Calendar health notices may still be sent.
 
 ## Notifications
 
@@ -122,7 +122,7 @@ group = "Japan ETFs"
 | `summary_interval_seconds` | `1800` | Seconds between periodic summaries. Set `0` to disable summaries. |
 | `summary_groups` | `[...]` | Group names, in display order, included in summary cards. ETFs in other groups can still alert but are omitted from summaries. |
 | `health_cooldown_seconds` | `3600` | Minimum seconds between identical health alerts. |
-| `failure_alert_after_rounds` | `3` | Consecutive full-source failures before a health alert is attempted. |
+| `failure_alert_after_rounds` | `3` | Consecutive failed or incomplete rounds before a health alert is attempted. |
 | `random_delay_min_seconds` | `1` | Minimum random delay before a quote request. |
 | `random_delay_max_seconds` | `5` | Maximum random delay before a quote request. |
 | `max_retries` | `3` | Maximum attempts for a failed quote or Webhook request. |
@@ -154,6 +154,13 @@ Create one table for each ETF you want to monitor.
 | `threshold` | Alert condition in percent. An alert is sent when `premium_rate <= threshold`. |
 | `group` | Logical group name. Add it to `summary_groups` to include it in periodic summaries. |
 
+## Quote safeguards and optional spread signals
+
+- The monitor warns daily in the last 30 days of its SSE calendar. If coverage ends, it pauses polling until the calendar is updated. It does not infer sessions from weekdays.
+- Quotes older than 10 minutes, more than 60 seconds ahead or outside the current session are excluded. Zero volume with no opening price is displayed as `停牌中` (inferred inactivity, not an official halt). Other missing data is unknown. Only valid quotes contribute to group ranges.
+- `[monitor].direct_quotes = true` bypasses environment proxies for Eastmoney quotes. AKShare uses the same upstream. Optionally set `MARKET_IOPV_SNAPSHOT=data/independent.json` in the environment for a trusted independent source. Supply a JSON object keyed by six-digit code, each value containing numeric `timestamp` (Unix seconds), `price`, `iopv`, `open`, and `volume` from one snapshot. It only fills missing or invalid rows; never substitute previous NAV.
+- To enable spreads, configure ETFs with group names `纳斯达克` and `美国50` and set `[spread_alerts].enabled = true`. The maximum Nasdaq premium minus the minimum US 50 premium triggers at or above `to_us50_threshold` (10 percentage points); the minimum Nasdaq minus the maximum US 50 triggers at or below `to_nasdaq_threshold` (5). Simultaneous signals are suppressed. Same-direction repeats on the same day require another `repeat_gap` (2 points) beyond the last alert and `cooldown_seconds` (1800 seconds). No position is assumed and no trade is placed.
+
 ## US market-temperature daily report
 
 The independent us_market_temperature.py task turns Nasdaq-100, S&P 500, VIX, VXN and best-effort CNN Fear & Greed data into one Feishu Markdown card. It is separate from ETF-premium monitoring and has its own configuration and restart-safe send state.
@@ -162,7 +169,7 @@ Copy temperature.example.toml to temperature.toml and set the daily-report Webho
 
     US_MARKET_TEMPERATURE_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-your-webhook
 
-The report defaults to Singapore time 09:00. It sends only after a new US stock-market close and will not send the same close twice after a restart. Use the runner to preview without sending or to run continuously:
+Set `[schedule].send_enabled = true` in `temperature.toml` for live delivery (disabled in the example). At 09:00 Singapore time the script checks all four series against the same two US closes. The full-day closure table covers 2026–2028; renew it before expiry. Failed deliveries retry 5, 15, 30 and 60 minutes after the first attempt. Only a successful Webhook business response records a close in `data/us_market_temperature_state.json`. Preview does not write state or send. Set `YAHOO_DIRECT=1` or `CNN_DIRECT=1` to bypass environment proxies separately.
 
     ./run_us_market_temperature.sh --preview
     ./run_us_market_temperature.sh

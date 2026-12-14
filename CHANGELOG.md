@@ -4,6 +4,11 @@
 
 ### Changed
 
+- Guard the SSE calendar boundary, reject stale quotes, classify inactive ETFs and monitor incomplete rounds.
+- Add opt-in Nasdaq-100 / US 50 spread signals, direct quote routing and optional independent IOPV snapshots.
+- Check webhook business responses, retry the US close digest, align trading dates and keep preview read-only.
+- Preserve standalone Webhook variables, launchers and separate state files.
+
 - Prefer Eastmoney targeted quote requests for configured ETFs, with AKShare retained as a compatibility fallback when the primary request fails.
 - Updated English and Simplified Chinese documentation to describe the resilient quote-source flow.
 

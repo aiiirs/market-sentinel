@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -24,6 +25,8 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 is unsupported.
     import tomli as tomllib
 
+
+from runtime_support import Heartbeat, check_webhook
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 LOGGER = logging.getLogger("market_sentinel")
@@ -42,12 +45,22 @@ class EtfConfig:
 
 
 @dataclass(frozen=True)
+class SpreadConfig:
+    enabled: bool
+    to_us50_threshold: float
+    to_nasdaq_threshold: float
+    cooldown_seconds: int
+    repeat_gap: float = 2.0
+
+
+@dataclass(frozen=True)
 class AppConfig:
     etfs: dict[str, EtfConfig]
     poll_seconds: int
     cooldown_seconds: int
     summary_interval_seconds: int
     summary_groups: tuple[str, ...]
+    spread_alerts: SpreadConfig
     health_cooldown_seconds: int
     failure_alert_after_rounds: int
     random_delay_min_seconds: float
@@ -60,6 +73,7 @@ class AppConfig:
     webhook_url: str
     health_webhook_url: str | None
     exchange_calendar: str
+    direct_quotes: bool = True
 
 
 @dataclass(frozen=True)
@@ -69,6 +83,15 @@ class Quote:
     price: float
     iopv: float
     premium_rate: float
+
+
+@dataclass(frozen=True)
+class UnavailableQuote:
+    """An ETF without a usable, current-session premium quote."""
+
+    code: str
+    name: str
+    reason: str
 
 
 def _required(mapping: Mapping[str, Any], key: str) -> Any:
@@ -119,14 +142,36 @@ def load_config(path: Path) -> AppConfig:
     if not isinstance(raw_summary_groups, list) or not all(isinstance(group, str) and group for group in raw_summary_groups):
         raise ConfigurationError("summary_groups must be a list of non-empty group names")
 
+    raw_spread = raw.get("spread_alerts", {})
+    if not isinstance(raw_spread, dict):
+        raise ConfigurationError("spread_alerts must be a table")
+    enabled = raw_spread.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigurationError("spread_alerts.enabled must be a boolean")
+    to_us50 = float(raw_spread.get("to_us50_threshold", 10.0))
+    to_nasdaq = float(raw_spread.get("to_nasdaq_threshold", 5.0))
+    spread_cooldown = int(raw_spread.get("cooldown_seconds", 1800))
+    repeat_gap = float(raw_spread.get("repeat_gap", 2.0))
+    direct = monitor.get("direct_quotes", True)
+    if not isinstance(direct, bool) or not math.isfinite(repeat_gap) or repeat_gap <= 0:
+        raise ConfigurationError("Invalid direct_quotes or repeat_gap")
+    if not all(number == number and 0 <= number < float("inf") for number in (to_us50, to_nasdaq)):
+        raise ConfigurationError("spread thresholds must be finite non-negative percentages")
+    if spread_cooldown < 0:
+        raise ConfigurationError("spread cooldown_seconds cannot be negative")
+    if enabled and not {"纳斯达克", "美国50"}.issubset({etf.group for etf in etfs.values()}):
+        raise ConfigurationError("spread alerts require 纳斯达克 and 美国50 ETF groups")
+
     webhook_env = str(_required(feishu, "webhook_env"))
     health_webhook_env = str(feishu.get("health_webhook_env", "")).strip()
     return AppConfig(
         etfs=etfs,
+        direct_quotes=direct,
         poll_seconds=int(_required(monitor, "poll_seconds")),
         cooldown_seconds=int(_required(monitor, "cooldown_seconds")),
         summary_interval_seconds=summary_interval_seconds,
         summary_groups=tuple(raw_summary_groups),
+        spread_alerts=SpreadConfig(enabled, to_us50, to_nasdaq, spread_cooldown, repeat_gap),
         health_cooldown_seconds=int(_required(monitor, "health_cooldown_seconds")),
         failure_alert_after_rounds=int(_required(monitor, "failure_alert_after_rounds")),
         random_delay_min_seconds=delay_min,
@@ -160,7 +205,7 @@ def _as_float(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number == number else None  # NaN is not a usable quote.
+    return number if math.isfinite(number) else None  # NaN is not a usable quote.
 
 
 def premium_rate_from_values(price: float, iopv: float, discount_rate: float | None) -> float:
@@ -172,12 +217,55 @@ def premium_rate_from_values(price: float, iopv: float, discount_rate: float | N
     return -discount_rate if discount_rate is not None else (price - iopv) / iopv * 100
 
 
+def quote_time_of(timestamp: Any) -> datetime | None:
+    try:
+        if isinstance(timestamp, (float, int)) or str(timestamp).isdigit():
+            seconds = float(timestamp)
+            return datetime.fromtimestamp(seconds / 1000 if seconds >= 1e12 else seconds, SHANGHAI)
+        value = datetime.fromisoformat(str(timestamp))
+        return value.astimezone(SHANGHAI) if value.tzinfo else value.replace(tzinfo=SHANGHAI)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def _quote_or_unavailable(
+    code: str, name: str, price: Any, iopv: Any, discount_rate: Any,
+    volume: Any, open_price: Any, timestamp: Any, now: datetime,
+) -> Quote | UnavailableQuote:
+    """A price left over from a halted/pre-open session is not an actionable premium."""
+    volume_value = _as_float(volume)
+    open_value = _as_float(open_price)
+    local = now.astimezone(SHANGHAI)
+    stamp = quote_time_of(timestamp)
+    if stamp and (stamp.date() != local.date() or not -60 <= (local - stamp).total_seconds() <= 600):
+        reason = "行情未更新"
+    elif volume_value == 0 and not open_value:
+        reason = "停牌中"
+    elif stamp is None or not is_trading_time(stamp) or (local.hour >= 13 and stamp.hour < 13):
+        reason = "行情未更新"
+    elif not volume_value or volume_value < 0 or not open_value or open_value < 0:
+        reason = "成交数据缺失"
+    else:
+        price_value = _as_float(price)
+        iopv_value = _as_float(iopv)
+        if price_value is not None and iopv_value is not None and price_value > 0 and iopv_value > 0:
+            return Quote(code, name, price_value, iopv_value,
+                         premium_rate_from_values(price_value, iopv_value, _as_float(discount_rate)))
+        reason = "价格或IOPV不可用"
+    LOGGER.warning("Premium unknown for %s: %s", code, reason)
+    return UnavailableQuote(code, name, reason)
+
+
 def is_trading_day(now: datetime, exchange: str) -> bool:
     """Return whether *now* falls on a published session of the exchange."""
     import exchange_calendars as xcals
 
-    calendar = xcals.get_calendar(exchange)
-    return bool(calendar.is_session(now.date()))
+    try:
+        calendar = xcals.get_calendar(exchange)
+        return bool(calendar.is_session(now.date()))
+    except Exception as error:
+        LOGGER.error("Calendar check failed: %s", type(error).__name__)
+        return False
 
 
 def is_trading_time(now: datetime) -> bool:
@@ -208,7 +296,7 @@ class StateStore:
             if isinstance(data, dict):
                 self.data.update(data)
         except (OSError, json.JSONDecodeError) as error:
-            LOGGER.warning("Unable to load state file %s: %s", self.path, error)
+            LOGGER.warning("Unable to load state file %s: %s", self.path, type(error).__name__)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -244,13 +332,19 @@ def request_with_retry(
             return operation()
         except Exception as error:  # Network and upstream-library exceptions vary by provider.
             last_error = error
-            LOGGER.warning("%s failed (%s/%s): %s", description, attempt, config.max_retries, error)
+            LOGGER.warning("%s failed (%s/%s): %s", description, attempt, config.max_retries, type(error).__name__)
             if attempt < config.max_retries:
                 time.sleep(config.retry_delay_seconds * attempt)
     raise RuntimeError(f"{description} failed after {config.max_retries} attempts") from last_error
 
 
-def fetch_quotes_from_akshare(config: AppConfig) -> dict[str, Quote]:
+def failure_kind(error: Exception) -> str:
+    # Only classify by exception type; URLs and response bodies can contain credentials.
+    cause = error.__cause__ or error
+    return type(cause).__name__
+
+
+def fetch_quotes_from_akshare(config: AppConfig) -> dict[str, Quote | UnavailableQuote]:
     """Fetch all ETF quotes once, then retain only the configured ETF codes."""
     def fetch() -> Any:
         import akshare as ak
@@ -258,43 +352,35 @@ def fetch_quotes_from_akshare(config: AppConfig) -> dict[str, Quote]:
         return ak.fund_etf_spot_em()
 
     dataframe = request_with_retry(fetch, config, "AKShare ETF quote request")
-    required_columns = {"代码", "最新价", "IOPV实时估值"}
+    required_columns = {"代码", "最新价", "IOPV实时估值", "成交量", "开盘价"}
     missing = required_columns.difference(dataframe.columns)
     if missing:
         raise RuntimeError(f"AKShare response is missing required columns: {sorted(missing)}")
 
     rows = dataframe[dataframe["代码"].astype(str).str.zfill(6).isin(config.etfs)]
-    quotes: dict[str, Quote] = {}
+    quotes: dict[str, Quote | UnavailableQuote] = {}
+    now = datetime.now(SHANGHAI)
     for _, row in rows.iterrows():
         code = str(row["代码"]).zfill(6)
-        price = _as_float(row["最新价"])
-        iopv = _as_float(row["IOPV实时估值"])
-        direct_rate = _as_float(row.get("基金折价率"))
-        if price is None or iopv is None or price <= 0 or iopv <= 0:
-            LOGGER.warning("Skipping %s because latest price or IOPV is invalid", code)
-            continue
-        premium_rate = premium_rate_from_values(price, iopv, direct_rate)
-        quotes[code] = Quote(
-            code=code,
-            name=config.etfs[code].name,
-            price=price,
-            iopv=iopv,
-            premium_rate=premium_rate,
+        quotes[code] = _quote_or_unavailable(
+            code, config.etfs[code].name, row["最新价"], row["IOPV实时估值"],
+            row.get("基金折价率"), row["成交量"], row["开盘价"],
+            row.get("更新时间"), now,
         )
     return quotes
 
 
-def fetch_targeted_quotes(config: AppConfig) -> dict[str, Quote]:
+def fetch_targeted_quotes(config: AppConfig) -> dict[str, Quote | UnavailableQuote]:
     """Fetch only configured ETFs from Eastmoney, avoiding all-market pagination."""
     import requests
 
     codes = sorted(config.etfs)
     secids = ",".join(
-        f"{1 if code.startswith(("5", "6", "9")) else 0}.{code}" for code in codes
+        f"{1 if code.startswith(('5', '6', '9')) else 0}.{code}" for code in codes
     )
     params = {
         "secids": secids,
-        "fields": "f2,f12,f14,f152,f402,f441",
+        "fields": "f2,f5,f12,f14,f17,f124,f152,f402,f441",
         "fltt": "2",
     }
 
@@ -302,7 +388,7 @@ def fetch_targeted_quotes(config: AppConfig) -> dict[str, Quote]:
         errors: list[str] = []
         for host in ("push2.eastmoney.com", "82.push2.eastmoney.com", "88.push2.eastmoney.com"):
             try:
-                response = requests.get(
+                response = session.get(
                     f"https://{host}/api/qt/ulist.np/get",
                     params=params,
                     headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"},
@@ -315,40 +401,64 @@ def fetch_targeted_quotes(config: AppConfig) -> dict[str, Quote]:
                     return rows
                 errors.append(f"{host}: invalid payload")
             except Exception as error:
-                errors.append(f"{host}: {error}")
+                errors.append(type(error).__name__)
+                LOGGER.warning("Targeted request %s: %s", host, type(error).__name__)
         raise RuntimeError("; ".join(errors))
 
-    rows = request_with_retry(fetch, config, "Eastmoney targeted ETF quote request")
-    quotes: dict[str, Quote] = {}
+    with requests.Session() as session:
+        session.trust_env = not config.direct_quotes
+        rows = request_with_retry(fetch, config, "Eastmoney targeted ETF quote request")
+    quotes: dict[str, Quote | UnavailableQuote] = {}
+    now = datetime.now(SHANGHAI)
     for row in rows:
         code = str(row.get("f12", "")).zfill(6)
         if code not in config.etfs:
             continue
-        price = _as_float(row.get("f2"))
-        iopv = _as_float(row.get("f441"))
-        discount_rate = _as_float(row.get("f402"))
-        if price is None or iopv is None or price <= 0 or iopv <= 0:
-            LOGGER.warning("Skipping %s because targeted quote price or IOPV is invalid", code)
-            continue
-        quotes[code] = Quote(
-            code=code,
-            name=config.etfs[code].name,
-            price=price,
-            iopv=iopv,
-            premium_rate=premium_rate_from_values(price, iopv, discount_rate),
+        quotes[code] = _quote_or_unavailable(
+            code, config.etfs[code].name, row.get("f2"), row.get("f441"),
+            row.get("f402"), row.get("f5"), row.get("f17"), row.get("f124"), now,
         )
     if not quotes:
-        raise RuntimeError("Eastmoney targeted response contained no valid configured ETF quotes")
+        raise RuntimeError("Eastmoney targeted response contained no configured ETF quotes")
     return quotes
 
 
-def fetch_quotes(config: AppConfig) -> dict[str, Quote]:
-    """Prefer targeted quotes; retain AKShare as a compatibility fallback."""
+def fill_from_snapshot(config, quotes, path, now):
+    """Optional normalized live IOPV feed, never mix price and IOPV from different rows."""
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(snapshot, dict):
+        raise ValueError("InvalidSnapshot")
+    for code, etf in config.etfs.items():
+        existing = quotes.get(code)
+        if isinstance(existing, Quote) or (existing and existing.reason == "停牌中"):
+            continue
+        row = snapshot.get(code)
+        if not isinstance(row, dict):
+            continue
+        candidate = _quote_or_unavailable(
+            code, etf.name, row.get("price"), row.get("iopv"), None, row.get("volume"),
+            row.get("open"), row.get("timestamp"), now)
+        if isinstance(candidate, Quote):
+            quotes[code] = candidate
+            LOGGER.info("Supplemented %s from independent snapshot", code)
+
+
+def fetch_quotes(config: AppConfig) -> dict[str, Quote | UnavailableQuote]:
+    snapshot = os.getenv("MARKET_IOPV_SNAPSHOT")
     try:
-        return fetch_targeted_quotes(config)
+        quotes = fetch_targeted_quotes(config)
     except Exception as error:
-        LOGGER.warning("Targeted ETF quote request failed; falling back to AKShare: %s", error)
+        LOGGER.warning("Targeted quote request failed: %s", type(error).__name__)
+        quotes = {}
+    if snapshot:
+        try:
+            fill_from_snapshot(config, quotes, Path(snapshot), datetime.now(SHANGHAI))
+        except (OSError, ValueError) as error:
+            LOGGER.warning("Independent snapshot unavailable: %s", type(error).__name__)
+    if not quotes:
+        LOGGER.warning("Using AKShare (same upstream)")
         return fetch_quotes_from_akshare(config)
+    return quotes
 
 
 def _card(title: str, lines: list[str], color: str) -> dict[str, Any]:
@@ -377,6 +487,23 @@ def low_premium_card(quote: Quote, threshold: float, now: datetime) -> dict[str,
     )
 
 
+def spread_card(direction: str, nasdaq: Quote, us50: Quote, gap: float, threshold: float, now: datetime) -> dict[str, Any]:
+    action = "可以转入美国50" if direction == "to_us50" else "可以转回纳指"
+    comparison = "≥" if direction == "to_us50" else "≤"
+    return _card(
+        "MarketSentinel · 跨组溢价差提醒",
+        [
+            f"**提示：** {action}",
+            f"**纳指参考：** {nasdaq.name}（`{nasdaq.code}`）{nasdaq.premium_rate:+.2f}%",
+            f"**美国50参考：** {us50.name}（`{us50.code}`）{us50.premium_rate:+.2f}%",
+            f"**纳指－美国50：** {gap:+.2f} 个百分点（触发条件 {comparison} {threshold:.2f}）",
+            f"**时间：** {now.astimezone(SHANGHAI):%Y-%m-%d %H:%M:%S}（北京时间）",
+            "**说明：** 仅比较场内溢价差，未计交易费用、跟踪误差或税费。",
+        ],
+        "orange",
+    )
+
+
 def health_card(kind: str, details: str, now: datetime) -> dict[str, Any]:
     return _card(
         "MarketSentinel 健康告警",
@@ -389,17 +516,29 @@ def health_card(kind: str, details: str, now: datetime) -> dict[str, Any]:
     )
 
 
-def summary_card(quotes: Mapping[str, Quote], config: AppConfig, now: datetime) -> dict[str, Any]:
-    """Build a compact group-range card without individual ETF details."""
+def summary_card(quotes: Mapping[str, Quote | UnavailableQuote], config: AppConfig, now: datetime) -> dict[str, Any]:
+    """Show one line per group, excluding unavailable ETFs from premium ranges."""
     grouped_rates: dict[str, list[float]] = {group: [] for group in config.summary_groups}
+    grouped_suspended: dict[str, int] = {group: 0 for group in config.summary_groups}
+    grouped_unknown: dict[str, int] = {group: 0 for group in config.summary_groups}
     grouped_thresholds: dict[str, set[float]] = {group: set() for group in config.summary_groups}
     for etf in config.etfs.values():
         if etf.group in grouped_thresholds:
             grouped_thresholds[etf.group].add(etf.threshold)
-    for code, quote in quotes.items():
-        group = config.etfs[code].group
-        if group in grouped_rates:
+    for code, etf in config.etfs.items():
+        group = etf.group
+        if group not in grouped_rates:
+            continue
+        quote = quotes.get(code)
+        if isinstance(quote, Quote):
             grouped_rates[group].append(quote.premium_rate)
+        elif isinstance(quote, UnavailableQuote):
+            if quote.reason == "停牌中":
+                grouped_suspended[group] += 1
+            else:
+                grouped_unknown[group] += 1
+        else:
+            grouped_unknown[group] += 1
 
     lines = ["**本轮实时溢价范围：**"]
     for group in config.summary_groups:
@@ -419,8 +558,10 @@ def summary_card(quotes: Mapping[str, Quote], config: AppConfig, now: datetime) 
                 f"- **{group}：** {min(rates):+.2f}% 至 {max(rates):+.2f}%｜"
                 f"**告警阈值：** {threshold_text}"
             )
+        elif grouped_suspended[group] and not grouped_unknown[group]:
+            lines.append(f"- **{group} 溢价：** 停牌中｜**告警阈值：** {threshold_text}")
         else:
-            lines.append(f"- **{group}：** 暂无有效行情｜**告警阈值：** {threshold_text}")
+            lines.append(f"- **{group} 溢价：** 未知｜**告警阈值：** {threshold_text}")
     lines.append(f"**更新时间：** {now.astimezone(SHANGHAI):%Y-%m-%d %H:%M:%S}（北京时间）")
     return _card("MarketSentinel · ETF 实时溢价汇总", lines, "blue")
 
@@ -432,10 +573,7 @@ def send_card(url: str, card: dict[str, Any], config: AppConfig) -> None:
 
     def post() -> None:
         response = requests.post(url, json=card, timeout=config.request_timeout_seconds)
-        response.raise_for_status()
-        body = response.json()
-        if body.get("code", 0) != 0:
-            raise RuntimeError(f"Feishu rejected message: {body}")
+        check_webhook(response)
 
     request_with_retry(post, config, "Feishu webhook request")
 
@@ -444,6 +582,8 @@ class Monitor:
     def __init__(self, config: AppConfig, state: StateStore) -> None:
         self.config = config
         self.state = state
+        self.heartbeat = Heartbeat()
+        self.push_failed = False
 
     def _send_health_alert(self, key: str, details: str, now: datetime) -> None:
         if self.state.in_cooldown("health_alerts", key, self.config.health_cooldown_seconds, now):
@@ -452,48 +592,101 @@ class Monitor:
         try:
             send_card(webhook, health_card(key, details, now), self.config)
         except Exception as error:
-            LOGGER.error("Unable to send health alert (%s): %s", key, error)
+            LOGGER.error("Unable to send health alert (%s): %s", key, type(error).__name__)
             return
         self.state.mark_sent("health_alerts", key, now)
 
-    def _send_summary(self, quotes: Mapping[str, Quote], now: datetime) -> None:
+    def _send_summary(self, quotes: Mapping[str, Quote | UnavailableQuote], now: datetime) -> None:
         interval = self.config.summary_interval_seconds
         if interval == 0 or self.state.in_cooldown("summary_alerts", "all", interval, now):
             return
         try:
             send_card(self.config.webhook_url, summary_card(quotes, self.config, now), self.config)
         except Exception as error:
-            LOGGER.error("Unable to send ETF premium summary: %s", error)
-            self._send_health_alert("飞书推送异常", f"实时溢价汇总发送失败：{error}", now)
+            LOGGER.error("Unable to send ETF premium summary: %s", type(error).__name__)
+            self.push_failed = True
+            self._send_health_alert("飞书推送异常", f"实时溢价汇总发送失败：{type(error).__name__}", now)
             return
         self.state.mark_sent("summary_alerts", "all", now)
         LOGGER.info("ETF premium summary sent for %s quotes", len(quotes))
 
+    def _send_spread_alert(self, quotes: Mapping[str, Quote | UnavailableQuote], now: datetime) -> None:
+        rule = self.config.spread_alerts
+        if not rule.enabled:
+            return
+        nasdaq = [quote for code, quote in quotes.items()
+                   if isinstance(quote, Quote) and self.config.etfs[code].group == "纳斯达克"]
+        us50 = [quote for code, quote in quotes.items()
+                if isinstance(quote, Quote) and self.config.etfs[code].group == "美国50"]
+        if not nasdaq or not us50:
+            LOGGER.info("Spread alert skipped: no valid quote in 纳斯达克 or 美国50 group")
+            return
+
+        nasdaq.sort(key=lambda q: q.premium_rate)
+        us50.sort(key=lambda q: q.premium_rate)
+        upper = round(nasdaq[-1].premium_rate - us50[0].premium_rate, 8)
+        lower = round(nasdaq[0].premium_rate - us50[-1].premium_rate, 8)
+        entry, exit_ = upper >= rule.to_us50_threshold, lower <= rule.to_nasdaq_threshold
+        if entry == exit_:
+            if entry:
+                LOGGER.warning("Spread conflict: both directions suppressed")
+            return
+        if entry:
+            direction, gap, threshold = "to_us50", upper, rule.to_us50_threshold
+            nasdaq_quote, us50_quote = nasdaq[-1], us50[0]
+        else:
+            direction, gap, threshold = "to_nasdaq", lower, rule.to_nasdaq_threshold
+            nasdaq_quote, us50_quote = nasdaq[0], us50[-1]
+        previous = self.state.data.get("spread_alerts", {}).get(direction, "")
+        if previous.startswith(now.date().isoformat()):
+            last = self.state.data.get("spread_gaps", {}).get(direction)
+            if last is None or round((gap - last) * (1 if entry else -1), 8) < rule.repeat_gap:
+                return
+            if self.state.in_cooldown("spread_alerts", direction, rule.cooldown_seconds, now):
+                return
+        try:
+            send_card(self.config.webhook_url,
+                      spread_card(direction, nasdaq_quote, us50_quote, gap, threshold, now), self.config)
+        except Exception as error:
+            LOGGER.error("Unable to send spread alert (%s): %s", direction, type(error).__name__)
+            self.push_failed = True
+            self._send_health_alert("飞书推送异常", f"跨组溢价差提醒发送失败：{type(error).__name__}", now)
+            return
+        self.state.data.pop("spread_position", None)
+        self.state.data.setdefault("spread_gaps", {})[direction] = gap
+        self.state.mark_sent("spread_alerts", direction, now)
+        LOGGER.info("Spread alert %s sent at %.2f percentage points", direction, gap)
+
     def run_once(self, now: datetime | None = None) -> None:
         now = now or datetime.now(SHANGHAI)
+        self.push_failed = False
         try:
             quotes = fetch_quotes(self.config)
         except Exception as error:
             failures = int(self.state.data.get("source_failure_rounds", 0)) + 1
             self.state.data["source_failure_rounds"] = failures
             self.state.save()
-            LOGGER.error("ETF quote round failed (%s consecutive rounds): %s", failures, error)
+            self.heartbeat.update("行情请求失败", False, error=failure_kind(error))
+            LOGGER.error("ETF quote round failed (%s consecutive rounds): %s", failures, failure_kind(error))
             if failures >= self.config.failure_alert_after_rounds:
-                self._send_health_alert("数据源异常", f"连续失败 {failures} 轮：{error}", now)
+                self._send_health_alert("数据源异常", f"连续失败 {failures} 轮：{failure_kind(error)}", now)
             return
 
-        if self.state.data.get("source_failure_rounds", 0):
-            LOGGER.info("ETF quote source recovered")
-            self.state.data["source_failure_rounds"] = 0
+        unknown = [code for code in self.config.etfs if code not in quotes or
+                   (isinstance(quotes[code], UnavailableQuote) and quotes[code].reason != "停牌中")]
+        failures = int(self.state.data["source_failure_rounds"]) + 1 if unknown else 0
+        if failures != self.state.data["source_failure_rounds"]:
+            self.state.data["source_failure_rounds"] = failures
             self.state.save()
-
-        missing_codes = set(self.config.etfs).difference(quotes)
-        for code in sorted(missing_codes):
-            LOGGER.warning("No valid quote returned for configured ETF %s", code)
-
+        if unknown and failures >= self.config.failure_alert_after_rounds:
+            self._send_health_alert("数据源异常", f"连续 {failures} 轮行情不全，本轮未知 {len(unknown)} 只", now)
         self._send_summary(quotes, now)
+        self._send_spread_alert(quotes, now)
 
         for code, quote in quotes.items():
+            if isinstance(quote, UnavailableQuote):
+                LOGGER.info("No premium alert for %s: %s", code, quote.reason)
+                continue
             etf = self.config.etfs[code]
             if quote.premium_rate > etf.threshold:
                 continue
@@ -503,11 +696,37 @@ class Monitor:
             try:
                 send_card(self.config.webhook_url, low_premium_card(quote, etf.threshold, now), self.config)
             except Exception as error:
-                LOGGER.error("Unable to send low-premium alert for %s: %s", code, error)
-                self._send_health_alert("飞书推送异常", f"{code} 的低溢价通知发送失败：{error}", now)
+                LOGGER.error("Unable to send low-premium alert for %s: %s", code, type(error).__name__)
+                self.push_failed = True
+                self._send_health_alert("飞书推送异常", f"{code} 的低溢价通知发送失败：{type(error).__name__}", now)
                 continue
             self.state.mark_sent("etf_alerts", code, now)
             LOGGER.info("Low-premium alert sent for %s at %.2f%%", code, quote.premium_rate)
+
+        phase = "推送失败" if self.push_failed else "行情不全" if unknown else "轮询完成"
+        self.heartbeat.update(phase, not unknown and not self.push_failed, missing=len(unknown), error=None)
+
+    def tick(self, now):
+        try:
+            import exchange_calendars as xcals
+            calendar = xcals.get_calendar(self.config.exchange_calendar)
+            last = calendar.last_session.date()
+            remaining = (last - now.date()).days
+            if remaining < 0:
+                raise ValueError("CalendarExpired")
+            trading = calendar.is_session(now.date())
+        except Exception as error:
+            self.heartbeat.update("日历不可用，暂停", False)
+            self._send_health_alert("交易日历不可用", "仅暂停 ETF 轮询，请核查交易日历覆盖范围", now)
+            LOGGER.error("Calendar unavailable: %s", type(error).__name__)
+            return
+        if remaining <= 30 and not self.state.data.get("health_alerts", {}).get("日历即将到期", "").startswith(str(now.date())):
+            self._send_health_alert("日历即将到期", f"当前仅覆盖至 {last}，请核实并更新日历依赖", now)
+        if self.heartbeat.fields.get("phase") == "日历不可用，暂停":
+            self.heartbeat.fields["failures"] = 0
+        self.heartbeat.update("等待交易时段", calendar_end=str(last))
+        if trading and is_trading_time(now):
+            self.run_once(now)
 
 
 def parse_args() -> argparse.Namespace:
@@ -522,21 +741,26 @@ def main() -> int:
     try:
         config = load_config(args.config)
     except (ConfigurationError, OSError, tomllib.TOMLDecodeError) as error:
-        print(f"Configuration error: {error}", file=sys.stderr)
+        print(f"Configuration error: {type(error).__name__}", file=sys.stderr)
         return 2
     configure_logging(config.log_file)
+    if config.direct_quotes:
+        # AKShare owns its requests session. Scope bypass to Eastmoney in this child only.
+        bypass = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
+        os.environ["no_proxy"] = ",".join(filter(None, (bypass, ".eastmoney.com")))
     monitor = Monitor(config, StateStore(config.state_file))
     LOGGER.info("MarketSentinel started with %s configured ETFs", len(config.etfs))
     while True:
         now = datetime.now(SHANGHAI)
-        if should_poll(now, config.exchange_calendar):
-            monitor.run_once(now)
-        else:
-            LOGGER.debug("Outside A-share trading session; waiting")
+        monitor.tick(now)
         if args.once:
             return 0
         time.sleep(config.poll_seconds)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        LOGGER.error("Market service exited: %s", type(error).__name__)
+        raise SystemExit(1) from None
