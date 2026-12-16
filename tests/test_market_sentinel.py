@@ -350,7 +350,8 @@ class MarketSentinelTests(unittest.TestCase):
             send.assert_called_once()
             self.assertIn("数据源异常", str(send.call_args))
 
-    def test_expired_calendar_pauses_only_market(self):
+    @patch("sse_calendar.download", side_effect=OSError)
+    def test_expired_calendar_pauses_only_market(self, download):
         with tempfile.TemporaryDirectory() as directory, patch("exchange_calendars.get_calendar") as calendar:
             monitor = sentinel.Monitor(FakeConfig(), sentinel.StateStore(Path(directory) / "test"))
             now = datetime(2026, 12, 14, 10, tzinfo=SHANGHAI)

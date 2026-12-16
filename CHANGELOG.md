@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Refresh and validate the SSE annual holiday table periodically, cache it across restarts and resume automatically after a calendar coverage gap.
+
 - Guard the SSE calendar boundary, reject stale quotes, classify inactive ETFs and monitor incomplete rounds.
 - Add opt-in Nasdaq-100 / US 50 spread signals, direct quote routing and optional independent IOPV snapshots.
 - Check webhook business responses, retry the US close digest, align trading dates and keep preview read-only.

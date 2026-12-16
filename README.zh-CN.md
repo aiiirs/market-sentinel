@@ -156,7 +156,7 @@ group = "日本 ETF"
 
 ## 行情保护与可选跨组提醒
 
-- 沪市日历到期前 30 天内每日预警，超出覆盖范围时暂停轮询，需更新日历；不按工作日猜测交易日。
+- 每周核对[上交所年度休市表](https://www.sse.com.cn/disclosure/dealinstruc/closed/)，距到期 45 天内改为每天，最后 7 天每 6 小时一次，最后 30 天每日预警。校验通过的表保存在 `state_file` 的 `sse_calendar` 字段，用于补充内置沪市日历。超出覆盖范围且无有效年度表时暂停 ETF 轮询，每小时重试，取得有效日历后自动恢复。年度表可能不包含临时休市。
 - 超过 10 分钟、超前超过 60 秒或跨交易时段的行情不参与计算。成交量为零且无开盘价时简写为“停牌中”，不代表交易所已确认停牌。其余缺失显示未知，分组范围只计算有效报价。
 - `[monitor].direct_quotes = true` 默认让东方财富行情直连，AKShare 回退仍依赖同一上游。可选环境变量 `MARKET_IOPV_SNAPSHOT=data/independent.json` 指定可信独立源提供的本地 JSON，以六位代码为键，每行同时包含数值型 `timestamp`（Unix 秒）、`price`、`iopv`、`open`、`volume`。只补缺，不用昨净值代替实时 IOPV。
 - 同时配置 `纳斯达克` 和 `美国50` 两个组后，可设置 `[spread_alerts].enabled = true`。纳指最高减美国50最低 ≥ `to_us50_threshold`（默认 10 个百分点）或纳指最低减美国50最高 ≤ `to_nasdaq_threshold`（默认 5 个百分点）时提醒。两向同时触发均不发；当天同向重复提醒须比上次进一步移动 `repeat_gap`（默认 2 个百分点）且经过 `cooldown_seconds`（默认 1800 秒）。不假设持仓，不执行交易。

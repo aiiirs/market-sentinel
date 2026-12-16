@@ -27,6 +27,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 is unsupported.
 
 
 from runtime_support import Heartbeat, check_webhook
+from sse_calendar import session_status
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 LOGGER = logging.getLogger("market_sentinel")
@@ -708,20 +709,15 @@ class Monitor:
 
     def tick(self, now):
         try:
-            import exchange_calendars as xcals
-            calendar = xcals.get_calendar(self.config.exchange_calendar)
-            last = calendar.last_session.date()
+            trading, last = session_status(now, self.config.exchange_calendar, self.state)
             remaining = (last - now.date()).days
-            if remaining < 0:
-                raise ValueError("CalendarExpired")
-            trading = calendar.is_session(now.date())
         except Exception as error:
             self.heartbeat.update("日历不可用，暂停", False)
             self._send_health_alert("交易日历不可用", "仅暂停 ETF 轮询，请核查交易日历覆盖范围", now)
             LOGGER.error("Calendar unavailable: %s", type(error).__name__)
             return
         if remaining <= 30 and not self.state.data.get("health_alerts", {}).get("日历即将到期", "").startswith(str(now.date())):
-            self._send_health_alert("日历即将到期", f"当前仅覆盖至 {last}，请核实并更新日历依赖", now)
+            self._send_health_alert("日历即将到期", f"当前覆盖至 {last}，正在定期检查上交所新日历", now)
         if self.heartbeat.fields.get("phase") == "日历不可用，暂停":
             self.heartbeat.fields["failures"] = 0
         self.heartbeat.update("等待交易时段", calendar_end=str(last))
