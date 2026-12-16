@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Add Tencent ETF fallback with per-symbol validation and automatic return to Eastmoney on recovery.
+
 - Refresh and validate the SSE annual holiday table periodically, cache it across restarts and resume automatically after a calendar coverage gap.
 
 - Guard the SSE calendar boundary, reject stale quotes, classify inactive ETFs and monitor incomplete rounds.

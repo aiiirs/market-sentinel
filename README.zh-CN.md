@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-MarketSentinel 用于在 A 股交易时段监控指定场内 ETF 的 IOPV 溢价率。程序优先通过东方财富的定向行情接口获取已配置 ETF 的行情；如该接口不可用，则回退至 AKShare。当溢价满足你设定的阈值时，向飞书（Lark）自定义机器人 Webhook 发送提醒。
+MarketSentinel 用于在 A 股交易时段监控指定场内 ETF 的 IOPV 溢价率。程序优先通过东方财富的定向行情接口获取已配置 ETF 的行情；行情缺失时优先由腾讯补齐，最后回退至 AKShare。当溢价满足你设定的阈值时，向飞书（Lark）自定义机器人 Webhook 发送提醒。
 
 > **免责声明**
 > 本项目仅用于信息监控和技术实验，不构成投资建议。公开行情数据可能延迟、缺失、不可用或错误。请勿将本项目用于自动交易。
@@ -12,7 +12,7 @@ MarketSentinel 用于在 A 股交易时段监控指定场内 ETF 的 IOPV 溢价
 每一轮监控会按以下流程执行：
 
 1. 判断当前是否处于上交所 A 股连续交易时段（北京时间 09:30–11:30、13:00–15:00）且为交易日。
-2. 优先从东方财富定向读取已配置 ETF 的行情，必要时回退至 AKShare。
+2. 优先从东方财富定向读取已配置 ETF 的行情，缺失或无效的行依次由腾讯、可选本地快照、AKShare 补齐。保留有效报价和停牌状态，每轮重新优先查询东方财富。
 3. 将上游字段“基金折价率”转换为本项目使用的 IOPV 溢价率：正数表示溢价，负数表示折价。
 4. 当某只 ETF 满足 `溢价率 <= 阈值` 时，发送低溢价提醒。
 5. 将已提醒时间持久化到本地，避免同一 ETF 在冷却期内重复提醒。
@@ -35,7 +35,7 @@ MarketSentinel 用于在 A 股交易时段监控指定场内 ETF 的 IOPV 溢价
 
 - Python 3.11 或更高版本。
 - 一个飞书/Lark 自定义机器人 Webhook。
-- 可访问东方财富/AKShare 上游行情和飞书/Lark 的网络。
+- 可访问东方财富、腾讯及 AKShare 上游行情和飞书/Lark 的网络。
 - macOS 不是必需；仅自启动模板使用 macOS `launchd`。
 
 ## 快速开始
@@ -158,7 +158,7 @@ group = "日本 ETF"
 
 - 每周核对[上交所年度休市表](https://www.sse.com.cn/disclosure/dealinstruc/closed/)，距到期 45 天内改为每天，最后 7 天每 6 小时一次，最后 30 天每日预警。校验通过的表保存在 `state_file` 的 `sse_calendar` 字段，用于补充内置沪市日历。超出覆盖范围且无有效年度表时暂停 ETF 轮询，每小时重试，取得有效日历后自动恢复。年度表可能不包含临时休市。
 - 超过 10 分钟、超前超过 60 秒或跨交易时段的行情不参与计算。成交量为零且无开盘价时简写为“停牌中”，不代表交易所已确认停牌。其余缺失显示未知，分组范围只计算有效报价。
-- `[monitor].direct_quotes = true` 默认让东方财富行情直连，AKShare 回退仍依赖同一上游。可选环境变量 `MARKET_IOPV_SNAPSHOT=data/independent.json` 指定可信独立源提供的本地 JSON，以六位代码为键，每行同时包含数值型 `timestamp`（Unix 秒）、`price`、`iopv`、`open`、`volume`。只补缺，不用昨净值代替实时 IOPV。
+- `[monitor].direct_quotes = true` 默认让东方财富和腾讯行情直连，AKShare 回退仍依赖同一上游。可选环境变量 `MARKET_IOPV_SNAPSHOT=data/independent.json` 指定可信独立源提供的本地 JSON，以六位代码为键，每行同时包含数值型 `timestamp`（Unix 秒）、`price`、`iopv`、`open`、`volume`。只补缺，不用昨净值代替实时 IOPV。
 - 同时配置 `纳斯达克` 和 `美国50` 两个组后，可设置 `[spread_alerts].enabled = true`。纳指最高减美国50最低 ≥ `to_us50_threshold`（默认 10 个百分点）或纳指最低减美国50最高 ≤ `to_nasdaq_threshold`（默认 5 个百分点）时提醒。两向同时触发均不发；当天同向重复提醒须比上次进一步移动 `repeat_gap`（默认 2 个百分点）且经过 `cooldown_seconds`（默认 1800 秒）。不假设持仓，不执行交易。
 
 ## 美股温度日报
@@ -209,7 +209,7 @@ launchctl bootout "gui/$(id -u)/com.marketsentinel.monitor"
 |---|---|
 | 没有提醒 | 确认当前是 A 股交易日且处于北京时间 09:30–11:30 或 13:00–15:00；检查阈值和冷却期。 |
 | 配置报错 | 确认 `.env` 存在、必填 Webhook 变量不为空、`config.toml` 是合法 TOML。 |
-| 行情请求失败 | 检查网络和日志；AKShare/东方财富上游接口可能超时或发生变更。 |
+| 行情请求失败 | 检查网络和日志；腾讯、AKShare/东方财富上游接口可能超时或发生变更。 |
 | Webhook 发送失败 | 确认机器人未被删除且地址仍有效；如 URL 泄露，立即轮换机器人。 |
 | 重复提醒 | 不要删除 `state_file`，它保存跨重启的冷却与汇总状态。 |
 
@@ -225,7 +225,7 @@ Webhook 地址属于敏感信息。发布配置或报告安全问题前，请阅
 
 ## 数据来源
 
-本项目优先通过东方财富公开行情接口读取已配置的 ETF 代码；[AKShare](https://github.com/akfamily/akshare) 作为兼容回退。两者均依赖公开上游数据，请自行确认使用条款和适用性。
+本项目优先通过东方财富公开行情接口读取已配置的 ETF 代码；[AKShare](https://github.com/akfamily/akshare) 作为兼容回退。腾讯 qt.gtimg.cn 接口并非正式服务，价格与 IOPV 算出的溢价和接口值偏差超过 0.03 个百分点时拒绝该行。各通道均依赖公开上游数据，请自行确认使用条款和适用性。
 
 ## 许可证
 

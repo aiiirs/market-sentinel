@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-MarketSentinel monitors the IOPV premium of selected China-listed ETFs during A-share trading sessions. It fetches configured ETF quotes through Eastmoney’s targeted endpoint, with AKShare as a compatibility fallback, and sends Feishu (Lark) incoming-Webhook notifications when a configured premium threshold is met.
+MarketSentinel monitors the IOPV premium of selected China-listed ETFs during A-share trading sessions. It fetches configured ETF quotes through Eastmoney’s targeted endpoint, with Tencent and then AKShare as fallbacks, and sends Feishu (Lark) incoming-Webhook notifications when a configured premium threshold is met.
 
 > **Disclaimer**
 > This project is for information monitoring and technical experimentation only. It is not investment advice. Public market data may be delayed, incomplete, unavailable, or incorrect. Do not use this project for trading automation.
@@ -12,7 +12,7 @@ MarketSentinel monitors the IOPV premium of selected China-listed ETFs during A-
 For every polling round, MarketSentinel:
 
 1. Checks whether the current time is within the Shanghai A-share continuous sessions (09:30–11:30 and 13:00–15:00, Asia/Shanghai) and is an SSE trading day.
-2. Fetches only the configured ETF quotes from Eastmoney first, then falls back to AKShare if necessary.
+2. Fetches only the configured ETF quotes from Eastmoney first, then fills missing or invalid rows from Tencent, an optional local snapshot and finally AKShare. Valid quotes and inferred halts are retained. Each new round starts with Eastmoney.
 3. Converts the upstream `基金折价率` field into this project's IOPV premium convention: positive means premium and negative means discount.
 4. Sends a low-premium card when `premium_rate <= threshold` for an ETF.
 5. Persists alert timestamps locally, so the same ETF will not be repeated during its cooldown period.
@@ -35,7 +35,7 @@ A group with one valid ETF displays one premium rate; a group with multiple ETFs
 
 - Python 3.11 or later.
 - A Feishu/Lark incoming Webhook bot.
-- Network access to Eastmoney/AKShare upstream data and Feishu/Lark.
+- Network access to Eastmoney, Tencent and AKShare upstream data and Feishu/Lark.
 - macOS is optional; only the included `launchd` template is macOS-specific.
 
 ## Quick start
@@ -158,7 +158,7 @@ Create one table for each ETF you want to monitor.
 
 - The monitor checks the [SSE annual closure table](https://www.sse.com.cn/disclosure/dealinstruc/closed/) weekly, daily within 45 days of expiry, and every six hours in the final week. It warns daily in the final 30 days. Verified tables are cached under `sse_calendar` in `state_file` and extend the installed XSHG calendar. If coverage lapses, ETF polling pauses and the monitor retries hourly until a valid calendar is available. Annual schedules may not include emergency closures.
 - Quotes older than 10 minutes, more than 60 seconds ahead or outside the current session are excluded. Zero volume with no opening price is displayed as `停牌中` (inferred inactivity, not an official halt). Other missing data is unknown. Only valid quotes contribute to group ranges.
-- `[monitor].direct_quotes = true` bypasses environment proxies for Eastmoney quotes. AKShare uses the same upstream. Optionally set `MARKET_IOPV_SNAPSHOT=data/independent.json` in the environment for a trusted independent source. Supply a JSON object keyed by six-digit code, each value containing numeric `timestamp` (Unix seconds), `price`, `iopv`, `open`, and `volume` from one snapshot. It only fills missing or invalid rows; never substitute previous NAV.
+- `[monitor].direct_quotes = true` bypasses environment proxies for Eastmoney and Tencent quotes. AKShare uses the same upstream. Optionally set `MARKET_IOPV_SNAPSHOT=data/independent.json` in the environment for a trusted independent source. Supply a JSON object keyed by six-digit code, each value containing numeric `timestamp` (Unix seconds), `price`, `iopv`, `open`, and `volume` from one snapshot. It only fills missing or invalid rows; never substitute previous NAV.
 - To enable spreads, configure ETFs with group names `纳斯达克` and `美国50` and set `[spread_alerts].enabled = true`. The maximum Nasdaq premium minus the minimum US 50 premium triggers at or above `to_us50_threshold` (10 percentage points); the minimum Nasdaq minus the maximum US 50 triggers at or below `to_nasdaq_threshold` (5). Simultaneous signals are suppressed. Same-direction repeats on the same day require another `repeat_gap` (2 points) beyond the last alert and `cooldown_seconds` (1800 seconds). No position is assumed and no trade is placed.
 
 ## US market-temperature daily report
@@ -225,7 +225,7 @@ Webhook URLs are secrets. Read [SECURITY.md](SECURITY.md) before reporting secur
 
 ## Data source
 
-The monitor queries only its configured ETF codes through Eastmoney’s public quote endpoint, with [AKShare](https://github.com/akfamily/akshare) retained as a fallback. Both rely on publicly available upstream market data; verify upstream terms and data suitability for your own use.
+The monitor queries only its configured ETF codes through Eastmoney’s public quote endpoint, with [AKShare](https://github.com/akfamily/akshare) retained as a fallback. Tencent’s unofficial qt.gtimg.cn ETF layout is checked against the premium computed from price and IOPV (0.03 percentage-point tolerance). All feeds rely on public market data; verify upstream terms and data suitability for your own use.
 
 ## License
 

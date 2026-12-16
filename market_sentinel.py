@@ -84,6 +84,7 @@ class Quote:
     price: float
     iopv: float
     premium_rate: float
+    as_of: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +252,7 @@ def _quote_or_unavailable(
         iopv_value = _as_float(iopv)
         if price_value is not None and iopv_value is not None and price_value > 0 and iopv_value > 0:
             return Quote(code, name, price_value, iopv_value,
-                         premium_rate_from_values(price_value, iopv_value, _as_float(discount_rate)))
+                         premium_rate_from_values(price_value, iopv_value, _as_float(discount_rate)), stamp)
         reason = "价格或IOPV不可用"
     LOGGER.warning("Premium unknown for %s: %s", code, reason)
     return UnavailableQuote(code, name, reason)
@@ -408,7 +409,8 @@ def fetch_targeted_quotes(config: AppConfig) -> dict[str, Quote | UnavailableQuo
 
     with requests.Session() as session:
         session.trust_env = not config.direct_quotes
-        rows = request_with_retry(fetch, config, "Eastmoney targeted ETF quote request")
+        # Try the three hosts once, then switch upstream without another retry cycle.
+        rows = fetch()
     quotes: dict[str, Quote | UnavailableQuote] = {}
     now = datetime.now(SHANGHAI)
     for row in rows:
@@ -444,6 +446,58 @@ def fill_from_snapshot(config, quotes, path, now):
             LOGGER.info("Supplemented %s from independent snapshot", code)
 
 
+def tencent_symbols(codes):
+    return {("sh" if code.startswith(("5", "6", "9")) else "sz") + code: code for code in codes}
+
+
+def parse_tencent(text, symbols, config, now):
+    """Unofficial ETF layout. Require a matching independent premium field."""
+    result = {}
+    for line in text.split(";"):
+        key, _, body = line.strip().partition("=")
+        code = symbols.get(key.removeprefix("v_"))
+        parts = body.strip('"').split("~")
+        if not code or len(parts) < 83 or parts[2] != code or parts[61] != "ETF" or parts[82] != "CNY":
+            continue
+        try:
+            stamp = datetime.strptime(parts[30], "%Y%m%d%H%M%S").replace(tzinfo=SHANGHAI)
+        except ValueError:
+            continue
+        # [78] intraday reference value, never [81] published NAV.
+        quote = _quote_or_unavailable(code, config.etfs[code].name, parts[3], parts[78], None,
+                                      parts[6], parts[5], stamp, now)
+        if isinstance(quote, Quote):
+            reported = _as_float(parts[77])
+            if reported is None or abs(quote.premium_rate - reported) > 0.03:
+                LOGGER.warning("Tencent premium mismatch for %s", code)
+                continue
+        result[code] = quote
+    return result
+
+
+def fetch_tencent_quotes(config, codes):
+    import requests
+
+    result = {}
+    with requests.Session() as session:
+        session.trust_env = not config.direct_quotes
+        for start in range(0, len(codes), 40):
+            symbols = tencent_symbols(codes[start:start + 40])
+            try:
+                response = session.get("https://qt.gtimg.cn/q=" + ",".join(symbols),
+                                       timeout=config.request_timeout_seconds)
+                response.raise_for_status()
+                result.update(parse_tencent(response.content.decode("gb18030", errors="replace"),
+                                            symbols, config, datetime.now(SHANGHAI)))
+            except requests.RequestException as error:
+                LOGGER.warning("Tencent request failed: %s", type(error).__name__)
+    return result
+
+
+def needs_quote(item):
+    return not isinstance(item, Quote) and not (isinstance(item, UnavailableQuote) and item.reason == "停牌中")
+
+
 def fetch_quotes(config: AppConfig) -> dict[str, Quote | UnavailableQuote]:
     snapshot = os.getenv("MARKET_IOPV_SNAPSHOT")
     try:
@@ -451,14 +505,43 @@ def fetch_quotes(config: AppConfig) -> dict[str, Quote | UnavailableQuote]:
     except Exception as error:
         LOGGER.warning("Targeted quote request failed: %s", type(error).__name__)
         quotes = {}
-    if snapshot:
+
+    def missing():
+        return sorted(code for code in config.etfs if needs_quote(quotes.get(code)))
+
+    def supplement(source, candidates):
+        filled = 0
+        for code in missing():
+            item = candidates.get(code)
+            if not needs_quote(item):
+                quotes[code] = item
+                filled += 1
+        LOGGER.info("%s fallback filled %d, still missing %d", source, filled, len(missing()))
+
+    if missing():
+        try:
+            supplement("Tencent", fetch_tencent_quotes(config, missing()))
+        except Exception as error:
+            LOGGER.warning("Tencent fallback failed: %s", type(error).__name__)
+    if snapshot and missing():
         try:
             fill_from_snapshot(config, quotes, Path(snapshot), datetime.now(SHANGHAI))
         except (OSError, ValueError) as error:
             LOGGER.warning("Independent snapshot unavailable: %s", type(error).__name__)
-    if not quotes:
-        LOGGER.warning("Using AKShare (same upstream)")
-        return fetch_quotes_from_akshare(config)
+    if missing():
+        try:
+            supplement("AKShare", fetch_quotes_from_akshare(config))
+        except Exception as error:
+            if not quotes:
+                raise
+            LOGGER.warning("AKShare fallback failed: %s", type(error).__name__)
+    now = datetime.now(SHANGHAI)
+    for code, item in quotes.items():
+        if isinstance(item, Quote) and item.as_of and (
+            (now - item.as_of).total_seconds() > 600 or not is_trading_time(now)
+            or (now.hour >= 13 and item.as_of.hour < 13)
+        ):
+            quotes[code] = UnavailableQuote(code, item.name, "行情未更新")
     return quotes
 
 
