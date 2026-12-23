@@ -7,4 +7,5 @@ send_enabled = false
 [cycle]
 sp500_threshold = 0.08
 nasdaq100_threshold = 0.10
+dow_jones_threshold = 0.08
 recovery_ratio = 0.99

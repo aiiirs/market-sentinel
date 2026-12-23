@@ -17,7 +17,13 @@ import requests
 
 from runtime_support import Heartbeat, check_webhook, write_json
 
-SYMBOLS = {"标普 500": "^GSPC", "纳斯达克 100": "^NDX", "VIX": "^VIX", "VXN": "^VXN"}
+INDICES = (
+    ("标普 500", "^GSPC", "sp500_threshold"),
+    ("纳斯达克 100", "^NDX", "nasdaq100_threshold"),
+    ("道琼斯工业平均指数", "^DJI", "dow_jones_threshold"),
+)
+SYMBOLS = {name: symbol for name, symbol, _ in INDICES}
+SYMBOLS.update({"VIX": "^VIX", "VXN": "^VXN"})
 LOG = logging.getLogger("us_temperature")
 NY = ZoneInfo("America/New_York")
 RETRY_MINUTES = (0, 5, 15, 30, 60)
@@ -116,8 +122,9 @@ def build_report(now, day, cycle):
             raise ValueError("MisalignedSeries")
         data[name] = series
     lines = [f"**美股收盘日：** {day}", "", "**指数行情**"]
-    lows = []
-    for name, key in (("标普 500", "sp500_threshold"), ("纳斯达克 100", "nasdaq100_threshold")):
+    lows = {}
+    cycle = {"dow_jones_threshold": 0.08, **cycle}
+    for name, _, key in INDICES:
         series = data[name]
         value, old = series[-1][1], series[-2][1]
         lines.append(f"- **{name.replace(' ', '')}：** {value:,.2f}（{value/old-1:+.2%}）")
@@ -128,24 +135,23 @@ def build_report(now, day, cycle):
                 f"- 当前距上一轮前高：{value/z['p'][1]-1:+.2%}",
                 f"- 距离历史高点：{value/max(q[1] for q in series)-1:.2%}",
             ])
-            if z["t"][0] not in lows:
-                lows.append(z["t"][0])
+            lows.setdefault(z["t"][0], []).append(name.replace(" ", ""))
     lines.extend(["", "**波动与情绪**"])
     for name in ("VIX", "VXN"):
         value, old = data[name][-1][1], data[name][-2][1]
         lines.append(f"**{name}：** {value:.2f}（{value/old-1:+.2%}）｜当前：{stage(value,name)}")
     lines.append("- VIX / VXN 越低：市场越平静、风险偏好通常更高；越高：避险需求与恐慌通常更强。")
-    for low in lows:
+    for low, names in lows.items():
         refs = []
         for name in ("VIX", "VXN"):
             value = dict(data[name]).get(low)
             refs.append(f"{name} {value:.2f}（{stage(value, name)}）" if value else f"{name} 暂不可用")
-        lines.append(f"- 上一轮低点情绪（{low:%Y-%m}）：" + "｜".join(refs))
+        lines.append(f"- {'、'.join(names)}上一轮低点情绪（{low:%Y-%m}）：" + "｜".join(refs))
     lines.extend(["", f"**CNN Fear & Greed：** {fgi(day)}", "- CNN F&G 越低：市场情绪越恐惧；越高：市场情绪越贪婪。"])
-    for low in lows:
+    for low, names in lows.items():
         reference = fgi(low, historical=True)
         if not reference.startswith("暂不可用"):
-            lines.append(f"- 上一轮低点情绪参考（{low:%Y-%m}）：CNN F&G {reference}")
+            lines.append(f"- {'、'.join(names)}上一轮低点情绪参考（{low:%Y-%m}）：CNN F&G {reference}")
     lines.extend(["", f"生成时间：{now:%Y-%m-%d %H:%M}（新加坡时间）"])
     return {"msg_type": "interactive", "card": {
         "header": {"title": {"tag": "plain_text", "content": "美股温度日报"}, "template": "blue"},

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Add the Dow Jones Industrial Average to the daily report, with a configurable 8% drawdown threshold and index labels for sentiment references.
+
 - Add Tencent ETF fallback with per-symbol validation and automatic return to Eastmoney on recovery.
 
 - Refresh and validate the SSE annual holiday table periodically, cache it across restarts and resume automatically after a calendar coverage gap.

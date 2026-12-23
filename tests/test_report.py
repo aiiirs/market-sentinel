@@ -60,5 +60,24 @@ class ReportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report.build_report(self.now, day, {})
 
+    @patch.object(report, "fgi", return_value="暂不可用")
+    def test_dow_details_and_legacy_settings(self, fgi):
+        day = report.latest_close(self.now)
+        dates = [day - timedelta(days=n) for n in (6, 5, 3, 0)]
+        cycle = dict(sp500_threshold=0.08, nasdaq100_threshold=0.10, recovery_ratio=0.99)
+
+        def prices(symbol):
+            return list(zip(dates, [100, 91, 100, 99] if symbol == "^DJI" else [20]*4))
+
+        with patch.object(report, "hist", side_effect=prices):
+            text = report.build_report(self.now, day, cycle)["card"]["elements"][0]["content"]
+            self.assertIn("- **道琼斯工业平均指数：** 99.00（-1.00%）\n"
+                          "- 上轮大跌幅度：-9.00%（2026-12）\n"
+                          "- 当前距上一轮前高：-1.00%\n"
+                          "- 距离历史高点：-1.00%", text)
+            self.assertIn("道琼斯工业平均指数上一轮低点情绪（2026-12）", text)
+            cycle["dow_jones_threshold"] = 0.10
+            self.assertNotIn("上轮大跌幅度", report.build_report(self.now, day, cycle)["card"]["elements"][0]["content"])
+
     def test_holiday(self):
         self.assertEqual(str(report.latest_close(self.now.replace(day=26))), "2026-12-24")
