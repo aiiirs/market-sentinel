@@ -58,26 +58,51 @@ class ReportTests(unittest.TestCase):
         day = report.latest_close(self.now)
         with patch.object(report, "hist", return_value=[(day, 1)]):
             with self.assertRaises(ValueError):
-                report.build_report(self.now, day, {})
+                report.build_report(self.now, day)
 
-    @patch.object(report, "fgi", return_value="暂不可用")
-    def test_dow_details_and_legacy_settings(self, fgi):
+    def render(self, sp, ndx):
         day = report.latest_close(self.now)
-        dates = [day - timedelta(days=n) for n in (6, 5, 3, 0)]
-        cycle = dict(sp500_threshold=0.08, nasdaq100_threshold=0.10, recovery_ratio=0.99)
+        dates = [day - timedelta(days=n) for n in (10, 7, 6, 5, 4, 3, 0)]
+        values = {"^GSPC": sp, "^NDX": ndx, "^DJI": [100]*7,
+                  "^VIX": [15, 31, 22, 18, 17, 20, 16], "^VXN": [20, 35, 26, 22, 21, 25, 24]}
+        with patch.object(report, "hist", side_effect=lambda symbol: list(zip(dates, values[symbol]))):
+            return report.build_report(self.now, day)["card"]["elements"][0]["content"]
 
-        def prices(symbol):
-            return list(zip(dates, [100, 91, 100, 99] if symbol == "^DJI" else [20]*4))
+    def test_active_and_previous(self):
+        text = self.render([100, 90, 99, 100, 110, 88, 99], [100, 110, 88, 95, 110, 80, 100])
+        quotes, rest = text.split("波动与情绪")
+        volatility, rest = rest.split("当前市场调整")
+        current, previous = rest.split("上轮市场调整")
+        self.assertEqual(quotes.count("距离历史高点"), 3)
+        self.assertEqual(text.count("道琼斯"), 1)
+        self.assertNotIn("CNN", text)
+        self.assertIn("VIX：31.00", volatility)
+        self.assertIn("VXN：35.00", volatility)
+        self.assertIn("已持续：2 个交易日", current)
+        self.assertIn("距离本轮低点：+25.00%", current)
+        self.assertIn("本轮最大回撤：-27.27%", current)
+        self.assertIn("恢复前高耗时：2 个交易日", previous)
+        self.assertIn("最大回撤：-20.00%", previous)
+        self.assertIn("当前距上轮前高：-9.09%", previous)
 
-        with patch.object(report, "hist", side_effect=prices):
-            text = report.build_report(self.now, day, cycle)["card"]["elements"][0]["content"]
-            self.assertIn("- **道琼斯工业平均指数：** 99.00（-1.00%）\n"
-                          "- 上轮大跌幅度：-9.00%（2026-12）\n"
-                          "- 当前距上一轮前高：-1.00%\n"
-                          "- 距离历史高点：-1.00%", text)
-            self.assertIn("道琼斯工业平均指数上一轮低点情绪（2026-12）", text)
-            cycle["dow_jones_threshold"] = 0.10
-            self.assertNotIn("上轮大跌幅度", report.build_report(self.now, day, cycle)["card"]["elements"][0]["content"])
+    def test_full_recovery_and_no_independent_nasdaq_trigger(self):
+        text = self.render([100, 90, 99, 100, 101, 102, 103], [100, 80, 70, 75, 80, 85, 90])
+        self.assertNotIn("当前市场调整", text)
+        self.assertIn("恢复前高耗时：尚未恢复", text)
+        self.assertIn("最大回撤：-30.00%", text)
+
+    def test_threshold_and_recovery_boundaries(self):
+        def cycles(values):
+            return report.market_cycles(list(enumerate(values)))
+        self.assertEqual(cycles([100, 91, 100]), (None, None))
+        self.assertEqual(cycles([100, 90, 99]), (None, 0))
+        self.assertEqual(cycles([100, 90, 100]), ((0, 2), None))
+
+    def test_ordered_peak_and_absolute_low(self):
+        stats = report.drawdown(list(enumerate([70, 100, 80, 90, 100])), 0, 3)
+        self.assertAlmostEqual(stats["loss"], -0.20)
+        self.assertAlmostEqual(stats["bounce"], 90/70 - 1)
+        self.assertEqual(stats["recovery"], 2)
 
     def test_holiday(self):
         self.assertEqual(str(report.latest_close(self.now.replace(day=26))), "2026-12-24")

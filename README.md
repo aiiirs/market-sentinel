@@ -163,20 +163,20 @@ Create one table for each ETF you want to monitor.
 
 ## US market-temperature daily report
 
-The independent us_market_temperature.py task turns Nasdaq-100, S&P 500, Dow Jones Industrial Average (^DJI), VIX, VXN and best-effort CNN Fear & Greed data into one Feishu Markdown card. It is separate from ETF-premium monitoring and has its own configuration and restart-safe send state.
+The independent us_market_temperature.py task turns Nasdaq-100, S&P 500, Dow Jones Industrial Average (^DJI), VIX, VXN into one Feishu Markdown card. It is separate from ETF-premium monitoring and has its own configuration and restart-safe send state.
 
 Copy temperature.example.toml to temperature.toml and set the daily-report Webhook in .env:
 
     US_MARKET_TEMPERATURE_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-your-webhook
 
-Set `[schedule].send_enabled = true` in `temperature.toml` for live delivery (disabled in the example). At 09:00 Singapore time the script checks all five series against the same two US closes. The full-day closure table covers 2026–2028; renew it before expiry. Failed deliveries retry 5, 15, 30 and 60 minutes after the first attempt. Only a successful Webhook business response records a close in `data/us_market_temperature_state.json`. Preview does not write state or send. Set `YAHOO_DIRECT=1` or `CNN_DIRECT=1` to bypass environment proxies separately.
+Set `[schedule].send_enabled = true` in `temperature.toml` for live delivery (disabled in the example). At 09:00 Singapore time the script checks all five series against the same two US closes. The full-day closure table covers 2026–2028; renew it before expiry. Failed deliveries retry 5, 15, 30 and 60 minutes after the first attempt. Only a successful Webhook business response records a close in `data/us_market_temperature_state.json`. Preview does not write state or send. Set `YAHOO_DIRECT=1` to bypass environment proxies.
 
     ./run_us_market_temperature.sh --preview
     ./run_us_market_temperature.sh
 
-The report includes daily index changes, the last completed configured drawdown cycle, distance from that cycle peak and the historical high, volatility stages and low-point emotion context. The threshold is configurable in temperature.toml: S&P 500 defaults to 8 percent, Nasdaq-100 to 10 percent and the Dow to 8 percent (dow_jones_threshold = 0.08). A positive current-vs-previous-peak value means the index is already above that earlier peak.
+The report shows three index closes and distances from record closes, then VIX and VXN with the prior S&P trough as reference. A 10% S&P 500 closing drawdown opens a window backdated to the peak. Full recovery closes it. Active windows show both S&P and Nasdaq drawdowns and rebounds. The last completed window compares each index’s maximum drawdown, distance from its corresponding peak and recovery in trading days, including later recovery. Legacy [cycle] settings are ignored.
 
-The first public version intentionally does not show PE. Free public PE data has inconsistent methodology, timing and availability, so it would give a misleading impression of precision. CNN Fear & Greed is optional: an unavailable endpoint is marked unavailable and never replaced with old data.
+The first public version intentionally does not show PE. Free public PE data has inconsistent methodology, timing and availability, so it would give a misleading impression of precision.
 
 ## macOS auto-start
 

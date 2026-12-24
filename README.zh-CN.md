@@ -163,20 +163,20 @@ group = "日本 ETF"
 
 ## 美股温度日报
 
-独立脚本 us_market_temperature.py 将纳斯达克100、标普500、道琼斯工业平均指数（^DJI）、VIX、VXN 和尽力获取的 CNN Fear & Greed 指数整理为一张飞书 Markdown 卡片。它与 ETF 溢价监控相互独立，拥有独立配置和跨重启去重状态。
+独立脚本 us_market_temperature.py 将纳斯达克100、标普500、道琼斯工业平均指数（^DJI）、VIX、VXN整理为一张飞书 Markdown 卡片。它与 ETF 溢价监控相互独立，拥有独立配置和跨重启去重状态。
 
 将 temperature.example.toml 复制为 temperature.toml，并在 .env 中填写日报 Webhook：
 
     US_MARKET_TEMPERATURE_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/替换为你的地址
 
-示例默认关闭推送。正式启用时在 `temperature.toml` 设置 `[schedule].send_enabled = true`。新加坡时间 09:00 检查五组行情最近两个收盘日是否一致。整日休市表覆盖 2026–2028 年，到期前需更新。首次失败后第 5、15、30、60 分钟重试，飞书业务码成功才在 `data/us_market_temperature_state.json` 记录收盘日。预览不发送、不改状态。可分别设置 `YAHOO_DIRECT=1`、`CNN_DIRECT=1` 直连。
+示例默认关闭推送。正式启用时在 `temperature.toml` 设置 `[schedule].send_enabled = true`。新加坡时间 09:00 检查五组行情最近两个收盘日是否一致。整日休市表覆盖 2026–2028 年，到期前需更新。首次失败后第 5、15、30、60 分钟重试，飞书业务码成功才在 `data/us_market_temperature_state.json` 记录收盘日。预览不发送、不改状态。可设置 `YAHOO_DIRECT=1` 直连。
 
     ./run_us_market_temperature.sh --preview
     ./run_us_market_temperature.sh
 
-日报包含指数日变动、达到配置阈值的上一轮已完成大跌、相对该轮前高和历史高点的位置、波动阶段及低点情绪参考。标普500默认阈值为 8%，纳斯达克100默认 10%，道琼斯默认 8%（dow_jones_threshold = 0.08），均在 temperature.toml 中调整。当前距上一轮前高为正数表示指数已经超过该轮下跌前的高点。
+标普500收盘价较前高回撤达到 10% 时确认调整，从该前高日算起，完全收复前高才结束。旧版 [cycle] 配置不再生效。三大指数显示收盘、日涨跌幅和距历史高点的幅度；VIX、VXN 仅对照上轮标普低点。调整期间额外展示标普与纳指各自的当前回撤、最大回撤和相对区间最低收盘价的反弹。上轮调整按同一时间窗口分别计算两者的最大峰谷回撤、距对应前高的幅度及从谷底恢复至该前高的交易日数，恢复可跨越窗口结束日。
 
-第一版刻意不展示 PE。免费公开 PE 数据的口径、时效和可用性不一致，展示数值会产生不必要的精确性误导。CNN Fear & Greed 仅作可选情绪参考；接口不可用时会明确标记，不会用旧数据替代。
+第一版刻意不展示 PE。免费公开 PE 数据的口径、时效和可用性不一致，展示数值会产生不必要的精确性误导。
 
 ## macOS 自动启动
 
