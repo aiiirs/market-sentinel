@@ -116,44 +116,46 @@ def build_report(now, day):
         if [p[0] for p in series[-2:]] != [prior, day]:
             raise ValueError("MisalignedSeries")
         data[name] = series
-    lines = [f"**美股收盘日：** {day}", "", "**📊 指数行情**"]
+    # 飞书可能折叠空行，使用不换行空格占位；普通圆点避免 Markdown 列表影响后续缩进。
+    spacer = "\u00a0"
+    lines = [f"**美股收盘日：** {day}", spacer, "**📊 指数行情**"]
     for name in INDICES:
         series = data[name]
         value, old = series[-1][1], series[-2][1]
         lines.extend([
             f"**{name}：{value:,.2f}（{value/old-1:+.2%}）**",
-            f"- 距离历史高点：{value/max(p[1] for p in series)-1:.2%}",
+            f"　• 距离历史高点：{value/max(p[1] for p in series)-1:.2%}",
         ])
 
     previous, start = market_cycles(data["标普500"])
     tracked = ("标普500", "纳斯达克100")
     last = {name: drawdown(data[name], *previous) for name in tracked} if previous else {}
-    lines.extend(["", "**🌡️ 波动与情绪**"])
+    lines.extend([spacer, "**🌡️ 波动与情绪**"])
     for name in ("VIX", "VXN"):
         value, old = data[name][-1][1], data[name][-2][1]
         lines.append(f"**{name}：{value:.2f}（{value/old-1:+.2%}）｜{stage(value, name)}**")
     if previous:
         low = last["标普500"]["low_date"]
-        lines.append(f"上轮标普低点（{low:%Y-%m}）：")
+        lines.append(f"**上轮标普低点（{low:%Y-%m}）：**")
         for name in ("VIX", "VXN"):
             value = dict(data[name]).get(low)
             label = f"{value:.2f}（{stage(value, name)}）" if value else "暂不可用"
-            lines.append(f"- {name}：{label}")
+            lines.append(f"　• {name}：{label}")
 
     if start:
-        lines.extend(["", "**🔴 当前市场调整**", f"调整周期：{start:%Y-%m} 至今"])
+        lines.extend([spacer, "**🔴 当前市场调整**", f"调整周期：{start:%Y-%m} 至今"])
         for name in tracked:
             current = drawdown(data[name], start, day)
             if name == "标普500":
                 lines.append(f"已持续：{current['days']} 个交易日")
             lines.extend([
                 f"**{name}**",
-                f"- 当前回撤：{current['current']:.2%}",
-                f"- 本轮最大回撤：{current['loss']:.2%}（{current['low_date']:%Y-%m}）",
-                f"- 距离本轮低点：{current['bounce']:+.2%}",
+                f"　• 当前回撤：{current['current']:.2%}",
+                f"　• 本轮最大回撤：{current['loss']:.2%}（{current['low_date']:%Y-%m}）",
+                f"　• 距离本轮低点：{current['bounce']:+.2%}",
             ])
 
-    lines.extend(["", "**📉 上轮市场调整**"])
+    lines.extend([spacer, "**📉 上轮市场调整**"])
     if previous:
         lines.append(f"调整周期：{previous[0]:%Y-%m} 至 {previous[1]:%Y-%m}")
         for name, stats in last.items():
@@ -161,9 +163,9 @@ def build_report(now, day):
             duration = "尚未恢复" if days is None else f"{days} 个交易日"
             lines.extend([
                 f"**{name}**",
-                f"- 最大回撤：{stats['loss']:.2%}（{stats['low_date']:%Y-%m}）",
-                f"- 恢复前高耗时：{duration}",
-                f"- 当前距上轮前高：{data[name][-1][1]/stats['high']-1:+.2%}",
+                f"　• 最大回撤：{stats['loss']:.2%}（{stats['low_date']:%Y-%m}）",
+                f"　• 恢复前高耗时：{duration}",
+                f"　• 当前距上轮前高：{data[name][-1][1]/stats['high']-1:+.2%}",
             ])
     else:
         lines.append("暂无已完成的市场调整")

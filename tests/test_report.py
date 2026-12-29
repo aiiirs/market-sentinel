@@ -68,6 +68,17 @@ class ReportTests(unittest.TestCase):
         with patch.object(report, "hist", side_effect=lambda symbol: list(zip(dates, values[symbol]))):
             return report.build_report(self.now, day)["card"]["elements"][0]["content"]
 
+    def test_section_spacing_and_alignment(self):
+        text = self.render([100, 90, 99, 100, 110, 88, 99], [100, 110, 88, 95, 110, 80, 100])
+        sections = text.split("\n\u00a0\n")
+        self.assertEqual(len(sections), 5)
+        for section, count in zip(sections[1:], (3, 3, 2, 2)):
+            lines = section.splitlines()
+            self.assertTrue(lines[0].startswith("**"))
+            self.assertEqual(sum(line.startswith("**") for line in lines[1:]), count)
+            for line in lines[1:]:
+                self.assertTrue(line.startswith(("**", "　• ", "调整周期：", "已持续：")), line)
+
     def test_active_and_previous(self):
         text = self.render([100, 90, 99, 100, 110, 88, 99], [100, 110, 88, 95, 110, 80, 100])
         quotes, rest = text.split("波动与情绪")
