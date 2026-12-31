@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Include spreads and thresholds in periodic summaries. Repeat below-threshold alerts after cooldown or immediately on a further decline (default 0.5 percentage points).
+
 - Replace bidirectional alerts with independent strict below-threshold spread rules. Legacy configurations retain only the Nasdaq return alert.
 
 - Use S&P 500 corrections for both indices, show active and completed windows separately and remove CNN requests.

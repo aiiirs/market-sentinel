@@ -118,6 +118,27 @@ class MarketSentinelTests(unittest.TestCase):
             self.assertNotIn("513500", content)
             self.assertNotIn("价格", content)
 
+    def test_summary_includes_spreads_even_above_threshold(self):
+        now = datetime(2026, 8, 3, 10, 0, tzinfo=SHANGHAI)
+        config = FakeConfig()
+        config.spread_alerts = sentinel.SpreadConfig(True, RULES, 1800)
+        groups = ["纳斯达克", "纳斯达克", "美国50", "美国50", "标普500", "道琼斯"]
+        config.etfs = {str(i): sentinel.EtfConfig(str(i), g, 1, g) for i, g in enumerate(groups)}
+        quotes = {str(i): sentinel.Quote(str(i), groups[i], 1, 1, rate)
+                  for i, rate in enumerate([12, 10, 2, 4, 3, 4])}
+
+        def content():
+            return sentinel.summary_card(quotes, config, now)["card"]["elements"][0]["content"]
+
+        text = content()
+        self.assertIn("纳斯达克－美国50：** +6.00", text)
+        self.assertIn("标普500－道琼斯：** -1.00", text)
+        self.assertEqual(text.count("小于 5.00"), 2)
+        quotes["5"] = sentinel.UnavailableQuote("5", "道琼斯", "停牌中")
+        self.assertIn("标普500－道琼斯：** 停牌中", content())
+        del quotes["5"]
+        self.assertIn("标普500－道琼斯：** 未知", content())
+
     def test_single_quote_group_summary_shows_only_premium(self):
         now = datetime(2026, 8, 3, 10, 0, tzinfo=SHANGHAI)
         config = FakeConfig()
@@ -274,13 +295,21 @@ class MarketSentinelTests(unittest.TestCase):
                 self.assertIn("可以转回纳指", str(send_card.call_args_list[0]))
                 self.assertIn("可以转入标普500", str(send_card.call_args_list[1]))
                 monitor = sentinel.Monitor(config, sentinel.StateStore(config.state_file))
-                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 5)
+                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 6.51)
                 monitor._send_spread_alert(quotes, now + timedelta(minutes=5))
                 self.assertEqual(send_card.call_count, 2)
-                monitor._send_spread_alert(quotes, now + timedelta(minutes=30))
+                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 6.5)
+                monitor._send_spread_alert(quotes, now + timedelta(minutes=6))
                 self.assertEqual(send_card.call_count, 3)
-                monitor._send_spread_alert(quotes, now + timedelta(days=1))
+                # Only the unchanged S&P pair is due at minute 30.
+                monitor._send_spread_alert(quotes, now + timedelta(minutes=30))
+                self.assertEqual(send_card.call_count, 4)
+                self.assertIn("可以转入标普500", str(send_card.call_args))
+                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 8)
+                monitor._send_spread_alert(quotes, now + timedelta(minutes=36))
                 self.assertEqual(send_card.call_count, 5)
+                monitor._send_spread_alert(quotes, now + timedelta(days=1))
+                self.assertEqual(send_card.call_count, 7)
 
     def test_spread_alert_skips_missing_group_and_does_not_advance_on_send_failure(self):
         now = datetime(2026, 8, 3, 10, 0, tzinfo=SHANGHAI)

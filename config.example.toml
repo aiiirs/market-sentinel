@@ -23,7 +23,7 @@ exchange = "XSHG"
 [spread_alerts]
 enabled = false
 cooldown_seconds = 1800
-repeat_gap = 2.0
+repeat_gap = 0.5
 
 # min(target) - max(reference) < threshold (percentage points)
 [[spread_alerts.rules]]

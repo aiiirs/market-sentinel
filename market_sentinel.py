@@ -58,7 +58,7 @@ class SpreadConfig:
     enabled: bool
     rules: tuple[SpreadRule, ...]
     cooldown_seconds: int
-    repeat_gap: float = 2.0
+    repeat_gap: float = 0.5
 
 
 def parse_rules(raw, groups, enabled):
@@ -187,7 +187,7 @@ def load_config(path: Path) -> AppConfig:
         raise ConfigurationError("spread_alerts.enabled must be a boolean")
     rules = parse_rules(raw_spread, {etf.group for etf in etfs.values()}, enabled)
     spread_cooldown = int(raw_spread.get("cooldown_seconds", 1800))
-    repeat_gap = float(raw_spread.get("repeat_gap", 2.0))
+    repeat_gap = float(raw_spread.get("repeat_gap", 0.5))
     direct = monitor.get("direct_quotes", True)
     if not isinstance(direct, bool) or not math.isfinite(repeat_gap) or repeat_gap <= 0:
         raise ConfigurationError("Invalid direct_quotes or repeat_gap")
@@ -628,6 +628,25 @@ def health_card(kind: str, details: str, now: datetime) -> dict[str, Any]:
     )
 
 
+def spread_snapshot(quotes: Mapping[str, Quote | UnavailableQuote], config: AppConfig,
+                    rule: SpreadRule) -> tuple[Quote, Quote, float] | str:
+    """Use the same eligible quotes and extrema for summaries and alerts."""
+    def valid(group):
+        rows = [quotes.get(code) for code, etf in config.etfs.items() if etf.group == group]
+        if rows and all(isinstance(q, UnavailableQuote) and q.reason == "停牌中" for q in rows):
+            return None
+        return [q for q in rows if isinstance(q, Quote)]
+
+    targets, references = valid(rule.target), valid(rule.reference)
+    if targets is None or references is None:
+        return "停牌中"
+    if not targets or not references:
+        return "未知"
+    target = min(targets, key=lambda q: q.premium_rate)
+    reference = max(references, key=lambda q: q.premium_rate)
+    return target, reference, round(target.premium_rate - reference.premium_rate, 8)
+
+
 def summary_card(quotes: Mapping[str, Quote | UnavailableQuote], config: AppConfig, now: datetime) -> dict[str, Any]:
     """Show one line per group, excluding unavailable ETFs from premium ranges."""
     grouped_rates: dict[str, list[float]] = {group: [] for group in config.summary_groups}
@@ -674,6 +693,14 @@ def summary_card(quotes: Mapping[str, Quote | UnavailableQuote], config: AppConf
             lines.append(f"- **{group} 溢价：** 停牌中｜**告警阈值：** {threshold_text}")
         else:
             lines.append(f"- **{group} 溢价：** 未知｜**告警阈值：** {threshold_text}")
+    if config.spread_alerts.enabled and config.spread_alerts.rules:
+        lines.extend(["", "**跨组溢价差（百分点）：**"])
+        for rule in config.spread_alerts.rules:
+            snapshot = spread_snapshot(quotes, config, rule)
+            value = snapshot if isinstance(snapshot, str) else f"{snapshot[2]:+.2f}"
+            lines.append(f"- **{rule.target}－{rule.reference}：** {value}｜"
+                         f"**告警阈值：** 小于 {rule.threshold:.2f}")
+        lines.append("")
     lines.append(f"**更新时间：** {now.astimezone(SHANGHAI):%Y-%m-%d %H:%M:%S}（北京时间）")
     return _card("MarketSentinel · ETF 实时溢价汇总", lines, "blue")
 
@@ -726,16 +753,11 @@ class Monitor:
         config = self.config.spread_alerts
         if not config.enabled:
             return
-        groups: dict[str, list[Quote]] = {}
-        for code, quote in quotes.items():
-            if isinstance(quote, Quote):
-                groups.setdefault(self.config.etfs[code].group, []).append(quote)
         for rule in config.rules:
-            if rule.target not in groups or rule.reference not in groups:
+            snapshot = spread_snapshot(quotes, self.config, rule)
+            if isinstance(snapshot, str):
                 continue
-            target = min(groups[rule.target], key=lambda q: q.premium_rate)
-            reference = max(groups[rule.reference], key=lambda q: q.premium_rate)
-            gap = round(target.premium_rate - reference.premium_rate, 8)
+            target, reference, gap = snapshot
             if gap < rule.threshold:
                 self._notify_spread(rule, target, reference, gap, now)
 
@@ -749,9 +771,8 @@ class Monitor:
         previous = self.state.data.get("spread_alerts", {}).get(direction, "")
         if previous.startswith(now.date().isoformat()):
             last = self.state.data.get("spread_gaps", {}).get(direction)
-            if last is None or round(last - gap, 8) < config.repeat_gap:
-                return
-            if self.state.in_cooldown("spread_alerts", direction, config.cooldown_seconds, now):
+            improved = last is not None and round(last - gap, 8) >= config.repeat_gap
+            if not improved and self.state.in_cooldown("spread_alerts", direction, config.cooldown_seconds, now):
                 return
         try:
             send_card(self.config.webhook_url,
