@@ -15,6 +15,10 @@ import market_sentinel as sentinel
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
+RULES = (sentinel.SpreadRule("纳斯达克", "美国50", 5, "可以转回纳指"),
+         sentinel.SpreadRule("标普500", "道琼斯", 5, "可以转入标普500"))
+
+
 class FakeConfig:
     direct_quotes = True
     poll_seconds = 300
@@ -31,7 +35,7 @@ class FakeConfig:
     health_webhook_url = "https://example.invalid/health"
     exchange_calendar = "XSHG"
     summary_groups = ("标普500", "纳斯达克", "南方东证ETF")
-    spread_alerts = sentinel.SpreadConfig(False, 10.0, 5.0, 1800)
+    spread_alerts = sentinel.SpreadConfig(False, (), 1800)
     etfs = {"513500": sentinel.EtfConfig("513500", "测试 ETF", 0.8, "标普500")}
 
 
@@ -40,8 +44,7 @@ class MarketSentinelTests(unittest.TestCase):
         example = Path(__file__).resolve().parents[1] / "config.example.toml"
         with patch.dict(os.environ, {"MARKET_SENTINEL_FEISHU_WEBHOOK": "https://example.invalid/main"}):
             config = sentinel.load_config(example)
-        self.assertEqual(config.spread_alerts.to_us50_threshold, 10.0)
-        self.assertEqual(config.spread_alerts.to_nasdaq_threshold, 5.0)
+        self.assertEqual(config.spread_alerts.rules, RULES)
         self.assertFalse(config.spread_alerts.enabled)
 
     def test_akshare_discount_rate_is_converted_to_premium_rate(self):
@@ -239,12 +242,12 @@ class MarketSentinelTests(unittest.TestCase):
                 monitor.run_once(now + timedelta(minutes=10))
             self.assertEqual(send_card.call_count, 1)
 
-    def test_spread_conflict_and_independent_repeat(self):
+    def test_spread_boundary_and_independent_repeat(self):
         now = datetime(2026, 8, 3, 10, 0, tzinfo=SHANGHAI)
         with tempfile.TemporaryDirectory() as directory:
             config = FakeConfig()
             config.state_file = Path(directory) / "state.json"
-            config.spread_alerts = sentinel.SpreadConfig(True, 10.0, 5.0, 1800)
+            config.spread_alerts = sentinel.SpreadConfig(True, RULES, 1800)
             config.etfs = {
                 "159632": sentinel.EtfConfig("159632", "纳指低", 8.0, "纳斯达克"),
                 "513390": sentinel.EtfConfig("513390", "纳指高", 8.0, "纳斯达克"),
@@ -259,41 +262,39 @@ class MarketSentinelTests(unittest.TestCase):
             }
             monitor = sentinel.Monitor(config, sentinel.StateStore(config.state_file))
             with patch("market_sentinel.send_card") as send_card:
+                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 9)
                 monitor._send_spread_alert(quotes, now)
-                send_card.assert_not_called()
-                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 10)
+                send_card.assert_not_called()  # 9 - 4 == 5; reverse signal ignored
+                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 7)
+                for code, group, premium in (("513500", "标普500", 5.99), ("513400", "道琼斯", 1)):
+                    config.etfs[code] = sentinel.EtfConfig(code, group, 1, group)
+                    quotes[code] = sentinel.Quote(code, group, 1, 1, premium)
                 monitor._send_spread_alert(quotes, now)
-                self.assertEqual(send_card.call_count, 1)
-                self.assertIn("可以转入美国50", send_card.call_args.args[1]["card"]["elements"][0]["content"])
-                monitor = sentinel.Monitor(config, sentinel.StateStore(config.state_file))
-                monitor._send_spread_alert(quotes, now + timedelta(minutes=1))
-                self.assertEqual(send_card.call_count, 1)
-                quotes["513390"] = sentinel.Quote("513390", "纳指高", 1, 1, 16.0)
-                monitor._send_spread_alert(quotes, now + timedelta(minutes=5))
-                self.assertEqual(send_card.call_count, 1)
-                monitor._send_spread_alert(quotes, now + timedelta(minutes=31))
                 self.assertEqual(send_card.call_count, 2)
-                quotes["513390"] = sentinel.Quote("513390", "纳指高", 1, 1, 7.0)
-                monitor._send_spread_alert(quotes, now + timedelta(minutes=32))
+                self.assertIn("可以转回纳指", str(send_card.call_args_list[0]))
+                self.assertIn("可以转入标普500", str(send_card.call_args_list[1]))
+                monitor = sentinel.Monitor(config, sentinel.StateStore(config.state_file))
+                quotes["159632"] = sentinel.Quote("159632", "低", 1, 1, 5)
+                monitor._send_spread_alert(quotes, now + timedelta(minutes=5))
+                self.assertEqual(send_card.call_count, 2)
+                monitor._send_spread_alert(quotes, now + timedelta(minutes=30))
                 self.assertEqual(send_card.call_count, 3)
-                self.assertIn("可以转回纳指", send_card.call_args.args[1]["card"]["elements"][0]["content"])
-                self.assertNotIn("spread_position", monitor.state.data)
                 monitor._send_spread_alert(quotes, now + timedelta(days=1))
-                self.assertEqual(send_card.call_count, 4)
+                self.assertEqual(send_card.call_count, 5)
 
     def test_spread_alert_skips_missing_group_and_does_not_advance_on_send_failure(self):
         now = datetime(2026, 8, 3, 10, 0, tzinfo=SHANGHAI)
         with tempfile.TemporaryDirectory() as directory:
             config = FakeConfig()
             config.state_file = Path(directory) / "state.json"
-            config.spread_alerts = sentinel.SpreadConfig(True, 10.0, 5.0, 1800)
+            config.spread_alerts = sentinel.SpreadConfig(True, RULES, 1800)
             config.etfs = {
                 "513390": sentinel.EtfConfig("513390", "纳指", 8.0, "纳斯达克"),
                 "513850": sentinel.EtfConfig("513850", "美国50", 6.0, "美国50"),
             }
             monitor = sentinel.Monitor(config, sentinel.StateStore(config.state_file))
             quotes = {
-                "513390": sentinel.Quote("513390", "纳指", 1, 1, 14.0),
+                "513390": sentinel.Quote("513390", "纳指", 1, 1, 7.0),
                 "513850": sentinel.UnavailableQuote("513850", "美国50", "停牌中"),
             }
             with patch("market_sentinel.send_card") as send_card:
@@ -302,7 +303,8 @@ class MarketSentinelTests(unittest.TestCase):
             quotes["513850"] = sentinel.Quote("513850", "美国50", 1, 1, 4.0)
             with patch("market_sentinel.send_card", side_effect=RuntimeError("offline")):
                 monitor._send_spread_alert(quotes, now)
-            self.assertNotIn("spread_position", monitor.state.data)
+            self.assertTrue(monitor.push_failed)
+            self.assertFalse(monitor.state.data.get("spread_alerts"))
 
 
     def test_invalid_and_stale_quotes(self):

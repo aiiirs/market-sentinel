@@ -46,12 +46,47 @@ class EtfConfig:
 
 
 @dataclass(frozen=True)
+class SpreadRule:
+    target: str
+    reference: str
+    threshold: float
+    message: str
+
+
+@dataclass(frozen=True)
 class SpreadConfig:
     enabled: bool
-    to_us50_threshold: float
-    to_nasdaq_threshold: float
+    rules: tuple[SpreadRule, ...]
     cooldown_seconds: int
     repeat_gap: float = 2.0
+
+
+def parse_rules(raw, groups, enabled):
+    rows = raw.get("rules")
+    if "rules" not in raw:
+        # Older files only describe the Nasdaq/US50 pair. Retire the reverse alert.
+        rows = [dict(target="纳斯达克", reference="美国50",
+                     threshold=raw.get("to_nasdaq_threshold", 5.0), message="可以转回纳指")]
+    if not isinstance(rows, list):
+        raise ConfigurationError("Expected [[spread_alerts.rules]]")
+    rules = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("enabled", True), bool):
+            raise ConfigurationError("Invalid spread rule")
+        if not row.get("enabled", True):
+            continue
+        for field in ("target", "reference", "message"):
+            if not isinstance(row.get(field), str) or not row[field].strip():
+                raise ConfigurationError(f"Missing spread rule {field}")
+        target, reference = row["target"].strip(), row["reference"].strip()
+        pair = (target, reference)
+        if target == reference or pair in rules or (enabled and not set(pair) <= groups):
+            raise ConfigurationError(f"Invalid or duplicate spread pair: {pair}")
+        threshold = row.get("threshold")
+        if type(threshold) not in (int, float) or not math.isfinite(threshold):
+            raise ConfigurationError("Invalid spread threshold")
+        rules[pair] = SpreadRule(target, reference, threshold, row["message"].strip())
+    return tuple(rules.values())
 
 
 @dataclass(frozen=True)
@@ -150,19 +185,14 @@ def load_config(path: Path) -> AppConfig:
     enabled = raw_spread.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ConfigurationError("spread_alerts.enabled must be a boolean")
-    to_us50 = float(raw_spread.get("to_us50_threshold", 10.0))
-    to_nasdaq = float(raw_spread.get("to_nasdaq_threshold", 5.0))
+    rules = parse_rules(raw_spread, {etf.group for etf in etfs.values()}, enabled)
     spread_cooldown = int(raw_spread.get("cooldown_seconds", 1800))
     repeat_gap = float(raw_spread.get("repeat_gap", 2.0))
     direct = monitor.get("direct_quotes", True)
     if not isinstance(direct, bool) or not math.isfinite(repeat_gap) or repeat_gap <= 0:
         raise ConfigurationError("Invalid direct_quotes or repeat_gap")
-    if not all(number == number and 0 <= number < float("inf") for number in (to_us50, to_nasdaq)):
-        raise ConfigurationError("spread thresholds must be finite non-negative percentages")
     if spread_cooldown < 0:
         raise ConfigurationError("spread cooldown_seconds cannot be negative")
-    if enabled and not {"纳斯达克", "美国50"}.issubset({etf.group for etf in etfs.values()}):
-        raise ConfigurationError("spread alerts require 纳斯达克 and 美国50 ETF groups")
 
     webhook_env = str(_required(feishu, "webhook_env"))
     health_webhook_env = str(feishu.get("health_webhook_env", "")).strip()
@@ -173,7 +203,7 @@ def load_config(path: Path) -> AppConfig:
         cooldown_seconds=int(_required(monitor, "cooldown_seconds")),
         summary_interval_seconds=summary_interval_seconds,
         summary_groups=tuple(raw_summary_groups),
-        spread_alerts=SpreadConfig(enabled, to_us50, to_nasdaq, spread_cooldown, repeat_gap),
+        spread_alerts=SpreadConfig(enabled, rules, spread_cooldown, repeat_gap),
         health_cooldown_seconds=int(_required(monitor, "health_cooldown_seconds")),
         failure_alert_after_rounds=int(_required(monitor, "failure_alert_after_rounds")),
         random_delay_min_seconds=delay_min,
@@ -571,16 +601,14 @@ def low_premium_card(quote: Quote, threshold: float, now: datetime) -> dict[str,
     )
 
 
-def spread_card(direction: str, nasdaq: Quote, us50: Quote, gap: float, threshold: float, now: datetime) -> dict[str, Any]:
-    action = "可以转入美国50" if direction == "to_us50" else "可以转回纳指"
-    comparison = "≥" if direction == "to_us50" else "≤"
+def spread_card(rule: SpreadRule, target: Quote, reference: Quote, gap: float, now: datetime) -> dict[str, Any]:
     return _card(
         "MarketSentinel · 跨组溢价差提醒",
         [
-            f"**提示：** {action}",
-            f"**纳指参考：** {nasdaq.name}（`{nasdaq.code}`）{nasdaq.premium_rate:+.2f}%",
-            f"**美国50参考：** {us50.name}（`{us50.code}`）{us50.premium_rate:+.2f}%",
-            f"**纳指－美国50：** {gap:+.2f} 个百分点（触发条件 {comparison} {threshold:.2f}）",
+            f"**提示：** {rule.message}",
+            f"**{rule.target}最低：** {target.name}（`{target.code}`）{target.premium_rate:+.2f}%",
+            f"**{rule.reference}最高：** {reference.name}（`{reference.code}`）{reference.premium_rate:+.2f}%",
+            f"**{rule.target}－{rule.reference}：** {gap:+.2f} 个百分点（触发条件 小于 {rule.threshold:.2f}）",
             f"**时间：** {now.astimezone(SHANGHAI):%Y-%m-%d %H:%M:%S}（北京时间）",
             "**说明：** 仅比较场内溢价差，未计交易费用、跟踪误差或税费。",
         ],
@@ -695,42 +723,39 @@ class Monitor:
         LOGGER.info("ETF premium summary sent for %s quotes", len(quotes))
 
     def _send_spread_alert(self, quotes: Mapping[str, Quote | UnavailableQuote], now: datetime) -> None:
-        rule = self.config.spread_alerts
-        if not rule.enabled:
+        config = self.config.spread_alerts
+        if not config.enabled:
             return
-        nasdaq = [quote for code, quote in quotes.items()
-                   if isinstance(quote, Quote) and self.config.etfs[code].group == "纳斯达克"]
-        us50 = [quote for code, quote in quotes.items()
-                if isinstance(quote, Quote) and self.config.etfs[code].group == "美国50"]
-        if not nasdaq or not us50:
-            LOGGER.info("Spread alert skipped: no valid quote in 纳斯达克 or 美国50 group")
-            return
+        groups: dict[str, list[Quote]] = {}
+        for code, quote in quotes.items():
+            if isinstance(quote, Quote):
+                groups.setdefault(self.config.etfs[code].group, []).append(quote)
+        for rule in config.rules:
+            if rule.target not in groups or rule.reference not in groups:
+                continue
+            target = min(groups[rule.target], key=lambda q: q.premium_rate)
+            reference = max(groups[rule.reference], key=lambda q: q.premium_rate)
+            gap = round(target.premium_rate - reference.premium_rate, 8)
+            if gap < rule.threshold:
+                self._notify_spread(rule, target, reference, gap, now)
 
-        nasdaq.sort(key=lambda q: q.premium_rate)
-        us50.sort(key=lambda q: q.premium_rate)
-        upper = round(nasdaq[-1].premium_rate - us50[0].premium_rate, 8)
-        lower = round(nasdaq[0].premium_rate - us50[-1].premium_rate, 8)
-        entry, exit_ = upper >= rule.to_us50_threshold, lower <= rule.to_nasdaq_threshold
-        if entry == exit_:
-            if entry:
-                LOGGER.warning("Spread conflict: both directions suppressed")
-            return
-        if entry:
-            direction, gap, threshold = "to_us50", upper, rule.to_us50_threshold
-            nasdaq_quote, us50_quote = nasdaq[-1], us50[0]
-        else:
-            direction, gap, threshold = "to_nasdaq", lower, rule.to_nasdaq_threshold
-            nasdaq_quote, us50_quote = nasdaq[0], us50[-1]
+    def _notify_spread(self, rule: SpreadRule, target: Quote, reference: Quote,
+                       gap: float, now: datetime) -> None:
+        config = self.config.spread_alerts
+        direction = json.dumps([rule.target, rule.reference], ensure_ascii=False)
+        # Preserve the existing Nasdaq cooldown across upgrades.
+        if (rule.target, rule.reference) == ("纳斯达克", "美国50"):
+            direction = "to_nasdaq"
         previous = self.state.data.get("spread_alerts", {}).get(direction, "")
         if previous.startswith(now.date().isoformat()):
             last = self.state.data.get("spread_gaps", {}).get(direction)
-            if last is None or round((gap - last) * (1 if entry else -1), 8) < rule.repeat_gap:
+            if last is None or round(last - gap, 8) < config.repeat_gap:
                 return
-            if self.state.in_cooldown("spread_alerts", direction, rule.cooldown_seconds, now):
+            if self.state.in_cooldown("spread_alerts", direction, config.cooldown_seconds, now):
                 return
         try:
             send_card(self.config.webhook_url,
-                      spread_card(direction, nasdaq_quote, us50_quote, gap, threshold, now), self.config)
+                      spread_card(rule, target, reference, gap, now), self.config)
         except Exception as error:
             LOGGER.error("Unable to send spread alert (%s): %s", direction, type(error).__name__)
             self.push_failed = True

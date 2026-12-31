@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Replace bidirectional alerts with independent strict below-threshold spread rules. Legacy configurations retain only the Nasdaq return alert.
+
 - Use S&P 500 corrections for both indices, show active and completed windows separately and remove CNN requests.
 
 - Add the Dow Jones Industrial Average to the daily report, with a configurable 8% drawdown threshold and index labels for sentiment references.

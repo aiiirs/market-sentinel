@@ -22,10 +22,23 @@ exchange = "XSHG"
 # Optional: requires ETFs in both groups named 纳斯达克 and 美国50.
 [spread_alerts]
 enabled = false
-to_us50_threshold = 10.0
-to_nasdaq_threshold = 5.0
 cooldown_seconds = 1800
 repeat_gap = 2.0
+
+# min(target) - max(reference) < threshold (percentage points)
+[[spread_alerts.rules]]
+enabled = true
+target = "纳斯达克"
+reference = "美国50"
+threshold = 5.0
+message = "可以转回纳指"
+
+[[spread_alerts.rules]]
+enabled = true
+target = "标普500"
+reference = "道琼斯"
+threshold = 5.0
+message = "可以转入标普500"
 
 [feishu]
 webhook_env = "MARKET_SENTINEL_FEISHU_WEBHOOK"
